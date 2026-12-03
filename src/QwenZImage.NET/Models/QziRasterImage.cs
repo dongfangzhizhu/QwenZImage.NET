@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
 
@@ -173,6 +174,8 @@ public sealed class QziRasterImage
 
         int width = 0, height = 0, colorType = -1, bitDepth = 0;
         using MemoryStream compressed = new();
+        byte[]? palette = null;
+        byte[]? trns = null;
         int offset = 8;
         bool sawHeader = false, sawData = false;
 
@@ -198,12 +201,24 @@ public sealed class QziRasterImage
                 colorType = data[9];
                 byte compression = data[10], filter = data[11], interlace = data[12];
                 ValidateDimensions(width, height);
-                if (bitDepth != 8 || compression != 0 || filter != 0 || interlace != 0 ||
-                    colorType is not (0 or 2 or 4 or 6))
+                bool validFormat = compression == 0 && filter == 0 && interlace == 0 &&
+                    ((colorType is (0 or 2 or 4 or 6) && bitDepth is (8 or 16)) ||
+                     (colorType == 3 && bitDepth == 8));
+                if (!validFormat)
                     throw new ArgumentException(
-                        "Only non-interlaced 8-bit greyscale / RGB / RGBA PNGs are " +
-                        "supported (no palette, 16-bit or Adam7 images).", nameof(png));
+                        "Only non-interlaced 8/16-bit greyscale / RGB / RGBA and 8-bit palette " +
+                        "PNGs are supported (no Adam7 interlaced or sub-8-bit images).", nameof(png));
                 sawHeader = true;
+            }
+            else if (type.SequenceEqual("PLTE"u8))
+            {
+                if (data.Length == 0 || data.Length % 3 != 0 || data.Length > 256 * 3)
+                    throw new ArgumentException("Malformed PNG PLTE chunk.", nameof(png));
+                palette = data.ToArray();
+            }
+            else if (type.SequenceEqual("tRNS"u8))
+            {
+                trns = data.ToArray();
             }
             else if (type.SequenceEqual("IDAT"u8))
             {
@@ -218,100 +233,176 @@ public sealed class QziRasterImage
 
         if (!sawHeader || !sawData)
             throw new ArgumentException("PNG is missing IHDR or IDAT data.", nameof(png));
+        if (colorType == 3 && palette is null)
+            throw new ArgumentException("Indexed-color (palette) PNG is missing PLTE chunk.", nameof(png));
 
-        int samplesPerPixel = colorType switch { 0 => 1, 2 => 3, 4 => 2, _ => 4 };
-        int stride = checked(width * samplesPerPixel);
+        int samplesPerPixel = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, _ => 4 };
+        int bytesPerSample = bitDepth == 16 ? 2 : 1;
+        int bytesPerPixel = samplesPerPixel * bytesPerSample;
+        int stride = checked(width * bytesPerPixel);
         int rawLength = checked(height * (stride + 1));
-        byte[] raw = new byte[rawLength];
-        compressed.Position = 0;
-        using (ZLibStream zlib = new(compressed, CompressionMode.Decompress, leaveOpen: true))
+        int pixelsLength = checked(height * stride);
+        byte[] raw = ArrayPool<byte>.Shared.Rent(rawLength);
+        byte[] pixels = ArrayPool<byte>.Shared.Rent(pixelsLength);
+        try
         {
-            int read = 0;
-            while (read < raw.Length)
+            compressed.Position = 0;
+            using (ZLibStream zlib = new(compressed, CompressionMode.Decompress, leaveOpen: true))
             {
-                int count = zlib.Read(raw, read, raw.Length - read);
-                if (count == 0) break;
-                read += count;
+                int read = 0;
+                while (read < rawLength)
+                {
+                    int count = zlib.Read(raw, read, rawLength - read);
+                    if (count == 0) break;
+                    read += count;
+                }
+                if (read != rawLength)
+                    throw new ArgumentException("Truncated PNG image data.", nameof(png));
             }
-            if (read != raw.Length)
-                throw new ArgumentException("Truncated PNG image data.", nameof(png));
+
+            Unfilter(raw, pixels, height, stride, bytesPerPixel);
+            int plane = checked(width * height);
+            int channels = mask ? 1 : 3;
+            byte[] planar = new byte[checked(plane * channels)];
+
+            int paletteEntries = palette is not null ? palette.Length / 3 : 0;
+            bool hasGreyTrns = colorType == 0 && trns is { Length: >= 2 };
+            int greyTrnsKey = hasGreyTrns ? BinaryPrimitives.ReadUInt16BigEndian(trns) : -1;
+            bool hasRgbTrns = colorType == 2 && trns is { Length: >= 6 };
+            int rgbTrnsR = hasRgbTrns ? BinaryPrimitives.ReadUInt16BigEndian(trns.AsSpan(0, 2)) : -1;
+            int rgbTrnsG = hasRgbTrns ? BinaryPrimitives.ReadUInt16BigEndian(trns.AsSpan(2, 2)) : -1;
+            int rgbTrnsB = hasRgbTrns ? BinaryPrimitives.ReadUInt16BigEndian(trns.AsSpan(4, 2)) : -1;
+
+            for (int i = 0; i < plane; i++)
+            {
+                int r, g, b, a = 255;
+                if (bitDepth == 16)
+                {
+                    int p = i * bytesPerPixel;
+                    switch (colorType)
+                    {
+                        case 0:
+                        {
+                            int g16 = (pixels[p] << 8) | pixels[p + 1];
+                            r = g = b = pixels[p];
+                            if (hasGreyTrns && g16 == greyTrnsKey) a = 0;
+                            break;
+                        }
+                        case 2:
+                        {
+                            int r16 = (pixels[p] << 8) | pixels[p + 1];
+                            int g16 = (pixels[p + 2] << 8) | pixels[p + 3];
+                            int b16 = (pixels[p + 4] << 8) | pixels[p + 5];
+                            r = pixels[p]; g = pixels[p + 2]; b = pixels[p + 4];
+                            if (hasRgbTrns && r16 == rgbTrnsR && g16 == rgbTrnsG && b16 == rgbTrnsB) a = 0;
+                            break;
+                        }
+                        case 4:
+                            r = g = b = pixels[p];
+                            a = pixels[p + 2];
+                            break;
+                        default:
+                            r = pixels[p]; g = pixels[p + 2]; b = pixels[p + 4];
+                            a = pixels[p + 6];
+                            break;
+                    }
+                }
+                else
+                {
+                    switch (colorType)
+                    {
+                        case 0:
+                            r = g = b = pixels[i];
+                            if (hasGreyTrns && r == greyTrnsKey) a = 0;
+                            break;
+                        case 2:
+                            r = pixels[i * 3]; g = pixels[i * 3 + 1]; b = pixels[i * 3 + 2];
+                            if (hasRgbTrns && r == rgbTrnsR && g == rgbTrnsG && b == rgbTrnsB) a = 0;
+                            break;
+                        case 3:
+                        {
+                            int idx = pixels[i];
+                            if (idx >= paletteEntries)
+                                throw new ArgumentException("PNG palette index out of range.", nameof(png));
+                            r = palette![idx * 3];
+                            g = palette[idx * 3 + 1];
+                            b = palette[idx * 3 + 2];
+                            if (trns is not null && idx < trns.Length) a = trns[idx];
+                            break;
+                        }
+                        case 4:
+                            r = g = b = pixels[i * 2]; a = pixels[i * 2 + 1];
+                            break;
+                        default:
+                            r = pixels[i * 4]; g = pixels[i * 4 + 1]; b = pixels[i * 4 + 2];
+                            a = pixels[i * 4 + 3];
+                            break;
+                    }
+                }
+                if (mask)
+                {
+                    int luminance = (77 * r + 150 * g + 29 * b) >> 8;
+                    planar[i] = (byte)((luminance * a) / 255);
+                }
+                else
+                {
+                    // Composite over white: the VAE always sees an OPAQUE reference,
+                    // so transparent pixels must not leak arbitrary RGB values.
+                    planar[i] = (byte)((r * a + 255 * (255 - a)) / 255);
+                    planar[plane + i] = (byte)((g * a + 255 * (255 - a)) / 255);
+                    planar[2 * plane + i] = (byte)((b * a + 255 * (255 - a)) / 255);
+                }
+            }
+            return new QziRasterImage(width, height, channels, planar);
         }
-
-        byte[] pixels = Unfilter(raw, width, height, stride, samplesPerPixel);
-        int plane = checked(width * height);
-        int channels = mask ? 1 : 3;
-        byte[] planar = new byte[checked(plane * channels)];
-
-        for (int i = 0; i < plane; i++)
+        finally
         {
-            int r, g, b, a = 255;
-            switch (colorType)
-            {
-                case 0:
-                    r = g = b = pixels[i];
-                    break;
-                case 2:
-                    r = pixels[i * 3]; g = pixels[i * 3 + 1]; b = pixels[i * 3 + 2];
-                    break;
-                case 4:
-                    r = g = b = pixels[i * 2]; a = pixels[i * 2 + 1];
-                    break;
-                default:
-                    r = pixels[i * 4]; g = pixels[i * 4 + 1]; b = pixels[i * 4 + 2];
-                    a = pixels[i * 4 + 3];
-                    break;
-            }
-            if (mask)
-            {
-                int luminance = (77 * r + 150 * g + 29 * b) >> 8;
-                planar[i] = (byte)((luminance * a) / 255);
-            }
-            else
-            {
-                // Composite over white: the VAE always sees an OPAQUE reference,
-                // so transparent pixels must not leak arbitrary RGB values.
-                planar[i] = (byte)((r * a + 255 * (255 - a)) / 255);
-                planar[plane + i] = (byte)((g * a + 255 * (255 - a)) / 255);
-                planar[2 * plane + i] = (byte)((b * a + 255 * (255 - a)) / 255);
-            }
+            ArrayPool<byte>.Shared.Return(pixels);
+            ArrayPool<byte>.Shared.Return(raw);
         }
-        return new QziRasterImage(width, height, channels, planar);
     }
 
-    private static byte[] Unfilter(byte[] raw, int width, int height, int stride,
-                                   int bytesPerPixel)
+    private static void Unfilter(byte[] raw, byte[] pixels, int height, int stride,
+                                 int bytesPerPixel)
     {
-        byte[] pixels = new byte[checked(height * stride)];
-        byte[] previous = new byte[stride];
-        byte[] current = new byte[stride];
-        for (int y = 0; y < height; y++)
+        byte[] previous = ArrayPool<byte>.Shared.Rent(stride);
+        byte[] current = ArrayPool<byte>.Shared.Rent(stride);
+        try
         {
-            int start = y * (stride + 1);
-            byte filter = raw[start];
-            raw.AsSpan(start + 1, stride).CopyTo(current);
-            for (int i = 0; i < stride; i++)
+            Array.Clear(previous, 0, stride);
+            for (int y = 0; y < height; y++)
             {
-                int left = i >= bytesPerPixel ? current[i - bytesPerPixel] : 0;
-                int above = previous[i];
-                int upperLeft = i >= bytesPerPixel ? previous[i - bytesPerPixel] : 0;
-                int value = current[i];
-                switch (filter)
+                int start = y * (stride + 1);
+                byte filter = raw[start];
+                raw.AsSpan(start + 1, stride).CopyTo(current);
+                for (int i = 0; i < stride; i++)
                 {
-                    case 0: break;                              // None
-                    case 1: value += left; break;               // Sub
-                    case 2: value += above; break;              // Up
-                    case 3: value += (left + above) / 2; break; // Average
-                    case 4: value += Paeth(left, above, upperLeft); break;
-                    default:
-                        throw new ArgumentException(
-                            $"Unsupported PNG row filter {filter}.", nameof(raw));
+                    int left = i >= bytesPerPixel ? current[i - bytesPerPixel] : 0;
+                    int above = previous[i];
+                    int upperLeft = i >= bytesPerPixel ? previous[i - bytesPerPixel] : 0;
+                    int value = current[i];
+                    switch (filter)
+                    {
+                        case 0: break;                              // None
+                        case 1: value += left; break;               // Sub
+                        case 2: value += above; break;              // Up
+                        case 3: value += (left + above) / 2; break; // Average
+                        case 4: value += Paeth(left, above, upperLeft); break;
+                        default:
+                            throw new ArgumentException(
+                                $"Unsupported PNG row filter {filter}.", nameof(raw));
+                    }
+                    current[i] = (byte)value;
                 }
-                current[i] = (byte)value;
+                current.AsSpan(0, stride).CopyTo(pixels.AsSpan(y * stride, stride));
+                (previous, current) = (current, previous);
             }
-            current.CopyTo(pixels, y * stride);
-            (previous, current) = (current, previous);
         }
-        return pixels;
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(current);
+            ArrayPool<byte>.Shared.Return(previous);
+        }
     }
 
     private static int Paeth(int a, int b, int c)

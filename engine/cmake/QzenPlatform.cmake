@@ -27,7 +27,7 @@ function(qzen_apply_platform_flags target)
         target_compile_options(${target} PRIVATE
             "$<$<COMPILE_LANGUAGE:C>:/std:c11;/utf-8;/openmp:llvm;/W3;/FI${QZEN_PLATFORM_HEADER}>"
             "$<$<COMPILE_LANGUAGE:CXX>:/std:c++17;/utf-8;/openmp:llvm;/W3;/FI${QZEN_PLATFORM_HEADER}>"
-            "$<$<COMPILE_LANGUAGE:CUDA>:-O2;-Xcompiler=/utf-8,-Xcompiler=/openmp:llvm,-Xcompiler=/FI${QZEN_PLATFORM_HEADER}>")
+            "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-Xcompiler=/utf-8,-Xcompiler=/openmp:llvm,-Xcompiler=/FI${QZEN_PLATFORM_HEADER}>")
 
         # qzen_gpu.cu exceeds the default COFF 64k section limit.
         target_compile_options(${target} PRIVATE
@@ -54,6 +54,8 @@ function(qzen_apply_platform_flags target)
         # No -licuuc: a link-time dependency on libicuuc.so.72 would make the
         # NuGet linux-x64 runtime unloadable on distros shipping .so.70/.so.74.
         # qzen_posix_unicode.c dlopen()s ICU instead, hence CMAKE_DL_LIBS.
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:CUDA>:-O3>")
         target_link_libraries(${target} PUBLIC
             m pthread stdc++ ${CMAKE_DL_LIBS})
     endif()

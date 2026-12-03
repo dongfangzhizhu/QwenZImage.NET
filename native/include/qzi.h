@@ -66,8 +66,8 @@ extern "C" {
 /* Qwen-Image 2.1 identity reference: one or more reference images are supplied
  * as IDENTITY CONDITION (WanGP video_prompt_type="I" / image_refs), not as an
  * img2img denoising origin. Output is a fresh generation that keeps the face.
- * The data path, validation and deterministic backend are complete; the CUDA
- * condition-prefix DiT injection is the next engine milestone. */
+ * Both the deterministic reference backend and the CUDA condition-prefix DiT
+ * backend implement this path. */
 #define QZI_FEATURE_QWEN21_IDENTITY_REF 0x10u
 /* Low-VRAM / memory profile. The engine can observe device VRAM and select a
  * budget preset that keeps the 7B DiT, VAEs and text tower runnable on small

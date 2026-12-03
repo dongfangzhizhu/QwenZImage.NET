@@ -94,7 +94,9 @@ static uint64_t config_fingerprint(const qzi_engine_config *config)
     static const char *const names[] = {
         "QZI_CONFIG", "QZI_QWEN21_DIR", "QZI_ZIMAGE_DIR",
         "QZI_QWEN21_LORA_DIR", "QZI_ZIMAGE_NUNCHAKU_DIR",
-        "QZI_ZIMAGE_CONTROL_DIR", "QZI_MODEL_CACHE"
+        "QZI_ZIMAGE_CONTROL_DIR", "QZI_ZIMAGE_DIT_DIR",
+        "QZI_ZIMAGE_VAE_DIR", "QZI_ZIMAGE_TEXT_DIR",
+        "QZI_ZIMAGE_TOKENIZER_PATH", "QZI_MODEL_CACHE"
     };
     uint64_t tag = 0x434F4E464947ULL; /* "CONFIG" */
     char value[2048];
@@ -503,7 +505,12 @@ static qzi_status stub_generate_qwen21_identity_ref(
     tag ^= s->config_tag;
     tag ^= (uint64_t)request->reference_count * 0xD6E8FEB86659FD93ULL;
     tag ^= float_bits(request->identity_ref_weight) * 0x9E3779B97F4A7C15ULL;
-    tag ^= (uint64_t)request->reference_encode_max_side * 0xBF58476D1CE4E5B9ULL;
+    {
+        uint32_t eff_cap = request->reference_encode_max_side
+            ? request->reference_encode_max_side
+            : QZI_REFERENCE_ENCODE_DEFAULT_MAX_SIDE;
+        tag ^= (uint64_t)eff_cap * 0xBF58476D1CE4E5B9ULL;
+    }
     for (i = 0; i < request->reference_count; i++) {
         size_t pixels = (size_t)request->reference_widths[i] *
                         (size_t)request->reference_heights[i];

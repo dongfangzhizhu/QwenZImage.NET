@@ -69,20 +69,19 @@ internal static class PngWriter
         output.Write(type);
         output.Write(data);
 
-        // CRC covers the chunk type followed by the chunk data.
-        byte[] crcInput = new byte[4 + data.Length];
-        type.CopyTo(crcInput);
-        data.CopyTo(crcInput.AsSpan(4));
+        // Streaming CRC covers chunk type followed by chunk data without
+        // allocating a second full-chunk buffer.
+        uint crcValue = Crc32Update(0xFFFFFFFFu, type);
+        crcValue = Crc32Update(crcValue, data) ^ 0xFFFFFFFFu;
         Span<byte> crc = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crc, Crc32(crcInput));
+        BinaryPrimitives.WriteUInt32BigEndian(crc, crcValue);
         output.Write(crc);
     }
 
-    private static uint Crc32(ReadOnlySpan<byte> data)
+    private static uint Crc32Update(uint crc, ReadOnlySpan<byte> data)
     {
-        uint crc = 0xFFFFFFFFu;
         foreach (byte b in data) crc = CrcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
-        return crc ^ 0xFFFFFFFFu;
+        return crc;
     }
 
     private static uint[] BuildCrcTable()

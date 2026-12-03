@@ -438,7 +438,8 @@ function renderIdentityRefs() {
   $("identity-empty").hidden = state.identityRefs.length > 0;
   $("identity-count").textContent = `${state.identityRefs.length}/10`;
   $("identity-weight-hint").textContent = Number($("identity-weight").value).toFixed(0);
-  $("identity-encode-hint").textContent = `${$("identity-encode-side").value} px`;
+  const encodeSide = Number($("identity-encode-side").value);
+  $("identity-encode-hint").textContent = encodeSide === 0 ? "Auto (memory profile)" : `${encodeSide} px`;
 }
 
 function strokeGeometry(event) {
@@ -748,7 +749,10 @@ function buildRequestBody() {
   if (isIdentityMode()) {
     body.identity_refs = state.identityRefs.slice();
     body.identity_ref_weight = Number($("identity-weight").value);
-    body.reference_encode_max_side = Number($("identity-encode-side").value);
+    const encodeSide = Number($("identity-encode-side").value);
+    if (encodeSide >= 16) {
+      body.reference_encode_max_side = encodeSide;
+    }
   }
   if (isEditMode()) {
     body.reference_image = state.referencePng;
@@ -1402,7 +1406,10 @@ function wire() {
   });
   $("control-scale").addEventListener("input", syncControlScaleHint);
   $("seed-dice").addEventListener("click", () => {
-    $("seed").value = String(crypto.getRandomValues(new Uint32Array(1))[0]);
+    const words = crypto.getRandomValues(new Uint32Array(2));
+    // 53-bit safe JS integer (keeps full precision in JSON while avoiding 32-bit cap).
+    const seed = (words[0] & 0x1FFFFF) * 0x100000000 + words[1];
+    $("seed").value = String(seed);
   });
   $("generate").addEventListener("click", submit);
   $("jobs-refresh").addEventListener("click", refreshJobs);

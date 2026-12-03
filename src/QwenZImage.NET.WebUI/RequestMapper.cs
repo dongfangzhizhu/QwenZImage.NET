@@ -183,19 +183,36 @@ public static class RequestMapper
         };
     }
 
+    /// <summary>
+    /// Opt-in environment variable allowing <c>identity_refs</c> entries over the
+    /// HTTP API to reference local PNG filesystem paths. Disabled by default so
+    /// an exposed WebUI cannot be used to read arbitrary files from disk.
+    /// </summary>
+    public const string AllowLocalPathsVariable = "QZI_WEBUI_ALLOW_LOCAL_PATHS";
+
     private static QziRasterImage DecodeReference(string source)
     {
         // Data URLs and standard PNG base64 both start with the same PNG
-        // signature bytes ("iVBORw0KGgo"); everything else is treated as a
-        // filesystem path so a missing file produces a clear FileNotFound.
+        // signature bytes ("iVBORw0KGgo").
         if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
             source.StartsWith("iVBORw0KGgo", StringComparison.Ordinal))
             return QziRasterImage.FromPngBase64(source);
-        if (File.Exists(source) || Path.IsPathRooted(source) ||
+
+        bool looksLikePath = Path.IsPathRooted(source) ||
             source.Contains(Path.DirectorySeparatorChar) ||
             source.Contains(Path.AltDirectorySeparatorChar) ||
-            source.Contains('\\'))
-            return QziRasterImage.FromPngFile(source);
+            source.Contains('\\') ||
+            File.Exists(source);
+        if (looksLikePath)
+        {
+            string? allow = Environment.GetEnvironmentVariable(AllowLocalPathsVariable);
+            if (string.Equals(allow?.Trim(), "1", StringComparison.Ordinal))
+                return QziRasterImage.FromPngFile(source);
+            throw new ArgumentException(
+                "Local filesystem paths in identity_refs are disabled over the HTTP API " +
+                "for security. Send base64 PNG data URLs, or set " +
+                $"{AllowLocalPathsVariable}=1 for trusted local-only scripted callers.");
+        }
         return QziRasterImage.FromPngBase64(source);
     }
 

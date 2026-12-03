@@ -16,10 +16,12 @@
 
 #include "qzi.h"
 #include "qzi_backend.h"
+#include "qzi_env.h"
 #include "qzi_internal.h"
 #include "qzi_png.h"
 
 #include "qzen_config.h"
+#include "qzen_gpu.h"
 #include "qzen_tokenizer.h"
 #include "qzen_qwen21_dit.h"
 #include "qzen_qwen21_text.h"
@@ -35,6 +37,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 /* On Windows the vendored engine's win32 shim supplies <dirent.h> (it is
  * force-included via /FI by qzen_apply_platform_flags and lives in the shim's
  * include directory). Keep the include unconditional: resolve_zimage_pack()
@@ -103,6 +108,10 @@ typedef struct qzen_state {
      * the DiT invalidates the device copies, so both are dropped together. */
     qzen_zimage_control *z_control;
     qzen_zimage_pipeline *z_control_pipe;
+    /* Cached Z-Image VAE so warm generations do not reload ~330 MB from disk
+     * and tear down the CUDA context on every call. */
+    qzen_zvae *z_vae_model;
+    char z_vae_loaded[QZEN_PATH_CAP];
 
     qzi_model_kind resident;
     uint64_t served;
@@ -159,13 +168,25 @@ static int first_file(const char *dir, const char *const *names, size_t count,
 }
 
 /* The engine's GPU paths are opt-in through environment switches. An explicit
- * 0 in the environment is respected so small cards can stay on the CPU. */
+ * 0 in the environment is respected so small cards can stay on the CPU. Uses
+ * qzi_getenv() so live Win32 env vars set by .NET are respected on Windows. */
 static void enable_env(const char *name, const char *value)
 {
-    const char *current = getenv(name);
-    if (current && *current) return;
+    char current[64];
+    if (qzi_getenv(name, current, sizeof(current)) != 0) return;
 #ifdef _WIN32
     _putenv_s(name, value);
+    SetEnvironmentVariableA(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+static void set_env_force(const char *name, const char *value)
+{
+#ifdef _WIN32
+    _putenv_s(name, value);
+    SetEnvironmentVariableA(name, value);
 #else
     setenv(name, value, 1);
 #endif
@@ -532,16 +553,21 @@ static void qwen21_progress(const char *phase, int completed, int total,
     bridge_emit(bridge, phase, (int32_t)completed, (int32_t)total);
 }
 
-/* qzen_zpipe_denoise's progress callback has no opaque pointer. The qzi ABI
- * serialises generation (single-flight), so exactly one denoise can be in
- * flight per process and a single static bridge is sufficient. */
-static progress_bridge *g_zimage_bridge;
-
-static void zimage_progress(uint32_t step, uint32_t steps)
+static int qwen21_should_cancel(void *opaque)
 {
-    progress_bridge *bridge = g_zimage_bridge;
-    if (!bridge) return;
+    progress_bridge *bridge = (progress_bridge *)opaque;
+    if (!bridge) return 0;
+    if (!bridge->cancelled && qzi_cancelled(bridge->callbacks))
+        bridge->cancelled = 1;
+    return bridge->cancelled;
+}
+
+static int zimage_progress_ex(uint32_t step, uint32_t steps, void *opaque)
+{
+    progress_bridge *bridge = (progress_bridge *)opaque;
+    if (!bridge) return 0;
     bridge_emit(bridge, "dit", (int32_t)step, (int32_t)steps);
+    return bridge->cancelled;
 }
 
 /* ------------------------------------------------------- model residency */
@@ -561,6 +587,11 @@ static void release_zimage(qzen_state *s)
         s->z_control = NULL;
     }
     s->z_control_pipe = NULL;
+    if (s->z_vae_model) {
+        qzen_zvae_free(s->z_vae_model);
+        s->z_vae_model = NULL;
+        s->z_vae_loaded[0] = '\0';
+    }
 }
 
 static void release_qwen21(qzen_state *s)
@@ -773,18 +804,32 @@ static qzi_status ensure_qwen21_dit(qzen_state *s, int turbo,
     return QZI_OK;
 }
 
+static int q21_post_drop_enabled(void)
+{
+    char v[16];
+    if (qzi_getenv("QZEN_Q21_POST_DROP", v, sizeof(v)) == 1 &&
+        (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "no")))
+        return 0;
+    return 1;
+}
+
 static int encode_text(qzen_state *s, const char *prompt,
                        float **rows, int *count, char *error, size_t cap)
 {
     uint32_t *ids = NULL;
-    size_t tokens = 0;
-    if (!qzen_qwen21_text_encode(s->tokenizer, prompt, &ids, &tokens,
-                                 error, cap))
-        return 0;
-    if (!tokens || tokens > 4096) {
+    size_t tokens = 0, drop = 0;
+    const int post_drop = q21_post_drop_enabled();
+    int encoded_ok = post_drop
+        ? qzen_qwen21_text_encode_full(s->tokenizer, prompt, &ids, &tokens,
+                                       &drop, error, cap)
+        : qzen_qwen21_text_encode(s->tokenizer, prompt, &ids, &tokens,
+                                  error, cap);
+    if (!encoded_ok) return 0;
+    size_t kept = tokens - drop;
+    if (!kept || kept > 4096) {
         qzen_tokenizer_ids_free(ids);
         qzi_set_error_fmt(error, cap,
-            "the prompt tokenises to %zu rows; qwen21 accepts 1..4096", tokens);
+            "the prompt tokenises to %zu rows; qwen21 accepts 1..4096", kept);
         return 0;
     }
     float *hidden = (float *)malloc(tokens * QZEN_QWEN21_TEXT_DIM *
@@ -809,8 +854,12 @@ static int encode_text(qzen_state *s, const char *prompt,
         return 0;
     }
     qzen_tokenizer_ids_free(ids);
+    if (drop > 0) {
+        memmove(hidden, hidden + drop * QZEN_QWEN21_TEXT_DIM,
+                kept * QZEN_QWEN21_TEXT_DIM * sizeof(float));
+    }
     *rows = hidden;
-    *count = (int)tokens;
+    *count = (int)kept;
     return 1;
 }
 
@@ -827,20 +876,22 @@ static int encode_text_vision(qzen_state *s, const char *prompt,
     }
     uint32_t *ids = NULL;
     int32_t *marks = NULL;
-    size_t tokens = 0;
-    if (!qzen_qwen21_text_encode_vision(s->tokenizer, prompt, pad_counts,
-                                        image_count, &ids, &tokens, &marks,
-                                        error, cap))
-        return 0;
-    if (!tokens || tokens > 4096) {
+    size_t tokens = 0, drop = 0;
+    const int post_drop = q21_post_drop_enabled();
+    int encoded_ok = post_drop
+        ? qzen_qwen21_text_encode_vision_full(s->tokenizer, prompt, pad_counts,
+                                              image_count, &ids, &tokens,
+                                              &marks, &drop, error, cap)
+        : qzen_qwen21_text_encode_vision(s->tokenizer, prompt, pad_counts,
+                                         image_count, &ids, &tokens, &marks,
+                                         error, cap);
+    if (!encoded_ok) return 0;
+    size_t kept = tokens - drop;
+    if (!kept || kept > 4096) {
         qzen_tokenizer_ids_free(ids); free(marks);
         qzi_set_error_fmt(error, cap,
             "the visual prompt tokenises to %zu rows; qwen21 accepts 1..4096",
-            tokens);
-        return 0;
-    }
-    if ((int)tokens <= 0) {
-        qzen_tokenizer_ids_free(ids); free(marks);
+            kept);
         return 0;
     }
     int pad_n = 0;
@@ -857,8 +908,13 @@ static int encode_text_vision(qzen_state *s, const char *prompt,
                                                 image_count, hidden, error, cap);
     qzen_tokenizer_ids_free(ids);
     if (!ok) { free(marks); free(hidden); return 0; }
+    if (drop > 0) {
+        memmove(hidden, hidden + drop * QZEN_QWEN21_TEXT_DIM,
+                kept * QZEN_QWEN21_TEXT_DIM * sizeof(float));
+        for (int i = 0; i < pad_n; i++) marks[i] -= (int32_t)drop;
+    }
     *rows = hidden;
-    *count = (int)tokens;
+    *count = (int)kept;
     if (pad_pos_out) *pad_pos_out = marks;
     else free(marks);
     if (pad_n_out) *pad_n_out = pad_n;
@@ -1235,25 +1291,29 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                                 (int)request->height / 16, cap, &ref_lw, &ref_lh);
         const uint32_t visual_w_px = (uint32_t)ref_lw * 16u;
         const uint32_t visual_h_px = (uint32_t)ref_lh * 16u;
-        visual_canvas = (uint8_t *)malloc((size_t)visual_w_px * visual_h_px * 3u);
+        const size_t visual_img_bytes = (size_t)visual_w_px * visual_h_px * 3u;
+        /* Allocate one contiguous slab with a distinct slice per reference so
+         * multi-reference requests never overwrite earlier references. */
+        visual_canvas = (uint8_t *)malloc(visual_img_bytes * identity->reference_count);
         if (!visual_canvas) {
             qzi_set_error(error, error_cap, "out of memory for the visual canvas");
             status = QZI_ERR_OUT_OF_MEMORY;
             goto done;
         }
         for (uint32_t index = 0; index < identity->reference_count; index++) {
+            uint8_t *slot_buf = visual_canvas + (size_t)index * visual_img_bytes;
             if (!resample_planar_cover(identity->reference_rgb[index],
                                        identity->reference_widths[index],
                                        identity->reference_heights[index],
                                        visual_w_px, visual_h_px, 3u,
-                                       visual_canvas)) {
+                                       slot_buf)) {
                 qzi_set_error_fmt(error, error_cap,
                                   "cannot fit visual reference %u",
                                   (unsigned)index);
                 status = QZI_ERR_ENGINE;
                 goto done;
             }
-            visual_rgb[index] = visual_canvas;
+            visual_rgb[index] = slot_buf;
             visual_w[index] = visual_w_px;
             visual_h[index] = visual_h_px;
             visual_pad_counts[index] = (ref_lw / 2) * (ref_lh / 2);
@@ -1614,14 +1674,20 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         identity ? identity_heights : NULL,
         identity ? identity_widths : NULL,
         identity ? (int)identity->reference_count : 0,
-        image_pad_mask
+        image_pad_mask,
+        qwen21_should_cancel, &bridge
     };
     local[0] = '\0';
     if (!qzen_qwen21_pipeline_run_ex(s->dit, s->vae, &sample, rgb,
                                      qwen21_progress, &bridge,
                                      local, sizeof(local))) {
-        qzi_set_error_fmt(error, error_cap, "sample: %s", local);
-        status = QZI_ERR_ENGINE;
+        if (bridge.cancelled || qzi_cancelled(callbacks)) {
+            qzi_set_error(error, error_cap, "cancelled during denoising");
+            status = QZI_ERR_CANCELLED;
+        } else {
+            qzi_set_error_fmt(error, error_cap, "sample: %s", local);
+            status = QZI_ERR_ENGINE;
+        }
         goto done;
     }
     if (bridge.cancelled || qzi_cancelled(callbacks)) {
@@ -1809,13 +1875,31 @@ static qzi_status qzen_generate_zimage_impl(void *context,
     const int want_pack = *s->z_pack_file ? 1 : -1;
     if (!s->zpipe || s->z_pack != want_pack ||
         strcmp(previous_id, pack_id) != 0) {
+        /* Preserve the 7.8 GiB Z-Image text encoder across bf16 <-> nunchaku
+         * DiT switches instead of reloading it from disk (~60-79 s saved). */
+        qzen_ztext_model *saved_text = NULL;
+        qzen_tokenizer *saved_tok = NULL;
+        qzen_ztext_config saved_text_cfg;
+        int detached_text = 0;
+        if (s->zpipe && s->z_text_resident) {
+            detached_text = qzen_zpipe_detach_text(
+                s->zpipe, &saved_text, &saved_tok, &saved_text_cfg);
+            if (detached_text) s->z_text_resident = 0;
+        }
         release_zimage(s);
         bridge_emit(&bridge, "model load", 0, 1);
         local[0] = '\0';
         s->zpipe = qzen_zpipe_load(dit_path, NULL, local, sizeof(local));
         if (!s->zpipe) {
+            if (detached_text)
+                qzen_zpipe_release_detached_text(saved_text, saved_tok);
             qzi_set_error_fmt(error, error_cap, "zimage DiT: %s", local);
             return QZI_ERR_ENGINE;
+        }
+        if (detached_text) {
+            qzen_zpipe_adopt_text(s->zpipe, saved_text, saved_tok,
+                                  &saved_text_cfg);
+            s->z_text_resident = 1;
         }
         s->z_pack = want_pack;
         snprintf(s->z_pack_id, sizeof(s->z_pack_id), "%s", pack_id);
@@ -1886,12 +1970,17 @@ static qzi_status qzen_generate_zimage_impl(void *context,
         }
 
         local[0] = '\0';
-        vae = qzen_zvae_load(s->z_vae, NULL, local, sizeof(local));
-        if (!vae) {
-            qzi_set_error_fmt(error, error_cap, "vae: %s", local);
-            status = QZI_ERR_ENGINE;
-            goto done;
+        if (!s->z_vae_model || strcmp(s->z_vae_loaded, s->z_vae) != 0) {
+            if (s->z_vae_model) { qzen_zvae_free(s->z_vae_model); s->z_vae_model = NULL; }
+            s->z_vae_model = qzen_zvae_load(s->z_vae, NULL, local, sizeof(local));
+            if (!s->z_vae_model) {
+                qzi_set_error_fmt(error, error_cap, "vae: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            snprintf(s->z_vae_loaded, sizeof(s->z_vae_loaded), "%s", s->z_vae);
         }
+        vae = s->z_vae_model;
         control_latent = (float *)malloc((size_t)16 * lh * lw * sizeof(float));
         if (!control_latent) {
             qzi_set_error(error, error_cap,
@@ -2010,24 +2099,27 @@ static qzi_status qzen_generate_zimage_impl(void *context,
         bridge_emit(&bridge, "image encode", 1, 1);
     }
 
-    g_zimage_bridge = &bridge;
     local[0] = '\0';
     /* ABI normalises the 0 sentinel to 0.65; keep the backend correct when a
      * custom caller hands us an unnormalised request. */
     const float context_scale = control_eff && control_eff->control_scale > 0.0f
                                     ? control_eff->control_scale : 0.65f;
     int denoised = control_eff
-        ? qzen_zpipe_denoise_control(s->zpipe, s->z_control, control_context,
-                                     context_scale, cap, cap_len, latents,
-                                     lh, lw, zimage_progress,
-                                     local, sizeof(local))
-        : qzen_zpipe_denoise(s->zpipe, cap, cap_len, latents,
-                             lh, lw, zimage_progress,
-                             local, sizeof(local));
-    g_zimage_bridge = NULL;
+        ? qzen_zpipe_denoise_control_ex(s->zpipe, s->z_control, control_context,
+                                        context_scale, cap, cap_len, latents,
+                                        lh, lw, zimage_progress_ex, &bridge,
+                                        local, sizeof(local))
+        : qzen_zpipe_denoise_ex(s->zpipe, cap, cap_len, latents,
+                                lh, lw, zimage_progress_ex, &bridge,
+                                local, sizeof(local));
     if (!denoised) {
-        qzi_set_error_fmt(error, error_cap, "denoise: %s", local);
-        status = QZI_ERR_ENGINE;
+        if (bridge.cancelled || qzi_cancelled(callbacks)) {
+            qzi_set_error(error, error_cap, "cancelled during denoising");
+            status = QZI_ERR_CANCELLED;
+        } else {
+            qzi_set_error_fmt(error, error_cap, "denoise: %s", local);
+            status = QZI_ERR_ENGINE;
+        }
         goto done;
     }
     if (bridge.cancelled || qzi_cancelled(callbacks)) {
@@ -2037,17 +2129,20 @@ static qzi_status qzen_generate_zimage_impl(void *context,
     }
 
     bridge_emit(&bridge, "vae", 0, 1);
-    /* A ControlNet request already loaded the VAE for the guide image; reuse
-     * it instead of re-reading ~330 MB before decoding. */
-    if (!vae) {
+    /* Reuse the resident Z-Image VAE instead of re-reading ~330 MB from disk
+     * and rebuilding its CUDA context on every generation. */
+    if (!s->z_vae_model || strcmp(s->z_vae_loaded, s->z_vae) != 0) {
+        if (s->z_vae_model) { qzen_zvae_free(s->z_vae_model); s->z_vae_model = NULL; }
         local[0] = '\0';
-        vae = qzen_zvae_load(s->z_vae, NULL, local, sizeof(local));
-        if (!vae) {
+        s->z_vae_model = qzen_zvae_load(s->z_vae, NULL, local, sizeof(local));
+        if (!s->z_vae_model) {
             qzi_set_error_fmt(error, error_cap, "vae: %s", local);
             status = QZI_ERR_ENGINE;
             goto done;
         }
+        snprintf(s->z_vae_loaded, sizeof(s->z_vae_loaded), "%s", s->z_vae);
     }
+    vae = s->z_vae_model;
     pixels = (float *)malloc((size_t)3 * width * height * sizeof(float));
     if (!pixels) {
         qzi_set_error(error, error_cap, "out of memory for decoded pixels");
@@ -2061,8 +2156,7 @@ static qzi_status qzen_generate_zimage_impl(void *context,
         status = QZI_ERR_ENGINE;
         goto done;
     }
-    qzen_zvae_free(vae);
-    vae = NULL;
+    vae = NULL; /* owned by s->z_vae_model */
 
     bridge_emit(&bridge, "encode", 0, 1);
     rgb = (uint8_t *)malloc((size_t)3 * width * height);
@@ -2076,7 +2170,7 @@ static qzi_status qzen_generate_zimage_impl(void *context,
     if (status == QZI_OK) { s->served++; s->resident = QZI_MODEL_ZIMAGE; }
 
 done:
-    if (vae) qzen_zvae_free(vae);
+    (void)vae; /* resident in s->z_vae_model; released in release_zimage/unload */
     free(rgb);
     free(guide);
     free(mask_canvas);
@@ -2178,12 +2272,16 @@ static qzi_status qzen_set_memory_profile(void *context,
     s->pool_release_mib = plan.pool_release_mib;
     s->reference_encode_cap = (uint32_t)plan.reference_encode_cap;
 
-    /* Publish the pool threshold to the engine. enable_env() respects an
-     * explicit caller override, so QZEN_GPU_POOL_RELEASE_MIB set by hand still
-     * wins over a profile. */
+    /* Update the pool release threshold immediately on the active CUDA default
+     * mempool AND force-update the env switch for future contexts so runtime
+     * profile switches take effect immediately rather than being ignored. */
     char value[32];
     snprintf(value, sizeof(value), "%d", s->pool_release_mib);
-    enable_env("QZEN_GPU_POOL_RELEASE_MIB", value);
+    set_env_force("QZEN_GPU_POOL_RELEASE_MIB", value);
+    if (s->pool_release_mib > 0) {
+        qzen_gpu_set_pool_release_threshold(
+            NULL, (uint64_t)s->pool_release_mib << 20);
+    }
     return QZI_OK;
 }
 
@@ -2201,6 +2299,11 @@ static qzi_status qzen_unload(void *context, char *error, size_t error_cap)
     if (s->zpipe && s->z_text_resident) {
         qzen_zpipe_release_text(s->zpipe);
         s->z_text_resident = 0;
+    }
+    if (s->z_vae_model) {
+        qzen_zvae_free(s->z_vae_model);
+        s->z_vae_model = NULL;
+        s->z_vae_loaded[0] = '\0';
     }
     return QZI_OK;
 }

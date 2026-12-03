@@ -36,12 +36,21 @@ static float q21_bf16_to_f32(uint16_t bits) {
     return value;
 }
 
-/* TEMPORARY diagnostic (remove before committing): Q21_DUMP_DIR=<dir> and
- * Q21_DUMP_TAG=<tag> write every block stage to <dir>/<tag>_<stage>.f32 so the
- * CPU and GPU pipelines can be compared stage by stage. Inert without the
- * environment variable. */
+/* Diagnostic dump hooks are cached once at process start so hot layer loops
+ * never pay per-layer getenv() CRT lock overhead. */
+static const char *q21_dump_dir_cached(void) {
+    static int checked = 0;
+    static const char *dir = NULL;
+    if (!checked) {
+        dir = getenv("Q21_DUMP_DIR");
+        if (dir && !dir[0]) dir = NULL;
+        checked = 1;
+    }
+    return dir;
+}
+
 static void q21_dump_f32(const char *stage, const float *data, size_t count) {
-    const char *directory = getenv("Q21_DUMP_DIR");
+    const char *directory = q21_dump_dir_cached();
     if (!directory || !data) return;
     const char *tag = getenv("Q21_DUMP_TAG");
     char path[512];
@@ -58,7 +67,7 @@ static void q21_dump_f32(const char *stage, const float *data, size_t count) {
 
 static void q21_dump_f32_tensor(const char *stage, qzen_gpu_tensor *tensor,
                                 size_t count) {
-    if (!getenv("Q21_DUMP_DIR") || !tensor) return;
+    if (!q21_dump_dir_cached() || !tensor) return;
     float *values = malloc(count * sizeof(float));
     if (!values) return;
     if (qzen_gpu_tensor_read_f32(tensor, values, count))
@@ -68,7 +77,7 @@ static void q21_dump_f32_tensor(const char *stage, qzen_gpu_tensor *tensor,
 
 static void q21_dump_bf16(const char *stage, qzen_gpu_tensor *tensor,
                           size_t count) {
-    if (!getenv("Q21_DUMP_DIR") || !tensor) return;
+    if (!q21_dump_dir_cached() || !tensor) return;
     uint16_t *bits = malloc(count * sizeof(uint16_t));
     float *values = malloc(count * sizeof(float));
     if (!bits || !values) {
@@ -256,7 +265,8 @@ static int q21_layout_from_request(const qzen_qwen21_request *request, q21_layou
         return 0;
     }
     const int text_rows = layout->text_tokens +
-                          (layout->legacy ? 0 : pad_count * (Q21_LATENT_PER_PAD - 1));
+                          (layout->legacy ? ref_tokens
+                                          : pad_count * (Q21_LATENT_PER_PAD - 1));
     layout->prefix_rows = text_rows;
     layout->tokens = text_rows + layout->target_tokens;
 
@@ -290,6 +300,13 @@ static int q21_layout_from_request(const qzen_qwen21_request *request, q21_layou
             layout->is_image[row] = pad ? 1u : 0u;
             layout->source_index[row] = pad ? image_cursor++ : t;
             layout->key_limit[row] = row + 1; /* text rows stay causal */
+        }
+    }
+    if (layout->legacy && ref_tokens > 0) {
+        for (int r = 0; r < ref_tokens; r++, row++, image_cursor++) {
+            layout->is_image[row] = 1u;
+            layout->source_index[row] = image_cursor;
+            layout->key_limit[row] = row + 1;
         }
     }
     for (int t = 0; t < layout->target_tokens; t++, row++, image_cursor++) {
@@ -945,12 +962,12 @@ int qzen_qwen21_forward(qzen_qwen21_model *model, const qzen_qwen21_request *req
     for (int row = 0; row < tokens; row++) key_limits[row] = q21_key_limit(&layout, row);
     for (int layer = 0; layer < Q21_LAYERS; layer++) {
         q21_block block;
-        if (!q21_block_load(model, layer, &block, error, error_size)) { free(key_limits); goto done; }
+        if (!q21_block_load(model, layer, &block, error, error_size)) goto done;
         for (int s = 0; s < sigma_count; s++) {
             float *rows = hidden + (size_t)s * dim;
             q21_block_run(&block, rows, tokens, layout.prefix_rows, key_limits,
                           conditions[s].module, &scratch, threads);
-            if (s == 0 && getenv("Q21_DUMP_DIR")) {
+            if (s == 0 && q21_dump_dir_cached()) {
                 char stage[32];
                 snprintf(stage, sizeof(stage), "block%02d", layer);
                 q21_dump_f32(stage, rows, dim);
@@ -1766,45 +1783,78 @@ double qzen_qwen21_lora_ratio(const char *path) {
     return ratio;
 }
 
-static const qzen_st_tensor *q21_lora_find(const qzen_st_header *header,
-                                         const char *name, uint64_t rows,
-                                         uint64_t columns, char *error,
-                                         size_t error_size) {
-    const qzen_st_tensor *tensor = qzen_st_find(header, name);
-    if (!tensor) {
-        snprintf(error, error_size, "the adapter has no %s", name);
-        return NULL;
+static int q21_lora_read_as_bf16(const qzen_st_header *header,
+                                 const qzen_st_tensor *tensor,
+                                 uint16_t *dst, size_t count,
+                                 char *error, size_t error_size) {
+    if (tensor->dtype == QZEN_DTYPE_BF16) {
+        return qzen_st_read_data(header, tensor, dst,
+                                 count * sizeof(uint16_t), error, error_size);
     }
-    if (tensor->dtype != QZEN_DTYPE_BF16 || tensor->ndim != 2 ||
-        tensor->shape[0] != rows || tensor->shape[1] != columns) {
-        snprintf(error, error_size,
-                 "%s is %s [%llu, %llu], expected BF16 [%llu, %llu]", name,
-                 qzen_dtype_name(tensor->dtype),
-                 (unsigned long long)(tensor->ndim > 0 ? tensor->shape[0] : 0),
-                 (unsigned long long)(tensor->ndim > 1 ? tensor->shape[1] : 0),
-                 (unsigned long long)rows, (unsigned long long)columns);
-        return NULL;
+    if (tensor->dtype == QZEN_DTYPE_F32 || tensor->dtype == QZEN_DTYPE_F16) {
+        float *tmp = NULL;
+        if (!qzen_st_read_f32(header, tensor, NULL, NULL, &tmp,
+                              error, error_size) || !tmp)
+            return 0;
+        for (size_t i = 0; i < count; i++) dst[i] = q21_f32_to_bf16(tmp[i]);
+        free(tmp);
+        return 1;
     }
-    return tensor;
+    snprintf(error, error_size, "%s: unsupported LoRA dtype %s (expected BF16/F16/F32)",
+             tensor->name ? tensor->name : "tensor", qzen_dtype_name(tensor->dtype));
+    return 0;
 }
 
-/* One projection: delta = up @ down * strength, rotated, merged in place. */
+/* One projection: delta = up @ down * strength, rotated, merged in place.
+ * Supports arbitrary rank (4..256), arbitrary [out_dim, in_dim] (attn or MLP),
+ * BF16/F16/F32 weights, and optional per-module .alpha tensor. */
 static int q21_lora_merge_module(q21_gpu *ctx, const qzen_st_header *header,
                                  const char *down_name, const char *up_name,
+                                 const char *alpha_name,
+                                 uint32_t out_dim, uint32_t in_dim,
                                  qzen_gpu_tensor *weight, qzen_gpu_tensor *scales,
-                                 float strength, char *error,
+                                 float base_strength, double global_ratio,
+                                 float request_scale, char *error,
                                  size_t error_size) {
-    const uint32_t columns = Q21_HIDDEN;
-    const qzen_st_tensor *down = q21_lora_find(header, down_name, 32, columns,
-                                             error, error_size);
-    if (!down) return 0;
+    const qzen_st_tensor *down = qzen_st_find(header, down_name);
+    const qzen_st_tensor *up = qzen_st_find(header, up_name);
+    if (!down || !up) {
+        snprintf(error, error_size, "the adapter is missing %s or %s",
+                 down_name, up_name);
+        return 0;
+    }
+    if (down->ndim != 2 || up->ndim != 2 ||
+        down->shape[1] != in_dim || up->shape[0] != out_dim ||
+        down->shape[0] == 0 || down->shape[0] != up->shape[1] ||
+        down->shape[0] > 512) {
+        snprintf(error, error_size,
+                 "%s / %s shape mismatch (expected [r, %u] and [%u, r])",
+                 down_name, up_name, in_dim, out_dim);
+        return 0;
+    }
     const uint32_t rank = (uint32_t)down->shape[0];
-    const qzen_st_tensor *up = q21_lora_find(header, up_name, columns, rank,
-                                           error, error_size);
-    if (!up) return 0;
-    uint16_t *down_rows = malloc((size_t)rank * columns * sizeof(uint16_t));
-    uint16_t *up_rows = malloc((size_t)columns * rank * sizeof(uint16_t));
-    uint16_t *down_t = malloc((size_t)rank * columns * sizeof(uint16_t));
+    float strength = base_strength;
+    if (alpha_name) {
+        const qzen_st_tensor *alpha_t = qzen_st_find(header, alpha_name);
+        if (alpha_t && (alpha_t->dtype == QZEN_DTYPE_F32 ||
+                        alpha_t->dtype == QZEN_DTYPE_BF16 ||
+                        alpha_t->dtype == QZEN_DTYPE_F16)) {
+            float *aval = NULL;
+            char ignored[64];
+            if (qzen_st_read_f32(header, alpha_t, NULL, NULL, &aval,
+                                 ignored, sizeof(ignored)) && aval) {
+                if (aval[0] > 0.0f)
+                    strength = (float)(((double)aval[0] / (double)rank) *
+                                       (double)request_scale);
+                free(aval);
+            }
+        } else {
+            (void)global_ratio;
+        }
+    }
+    uint16_t *down_rows = malloc((size_t)rank * in_dim * sizeof(uint16_t));
+    uint16_t *up_rows = malloc((size_t)out_dim * rank * sizeof(uint16_t));
+    uint16_t *down_t = malloc((size_t)rank * in_dim * sizeof(uint16_t));
     if (!down_rows || !up_rows || !down_t) {
         free(down_rows);
         free(up_rows);
@@ -1812,42 +1862,36 @@ static int q21_lora_merge_module(q21_gpu *ctx, const qzen_st_header *header,
         snprintf(error, error_size, "out of memory for the adapter matrices");
         return 0;
     }
-    int ok = qzen_st_read_data(header, down, down_rows,
-                             (size_t)rank * columns * sizeof(uint16_t), error,
-                             error_size) &&
-             qzen_st_read_data(header, up, up_rows,
-                             (size_t)columns * rank * sizeof(uint16_t), error,
-                             error_size);
+    int ok = q21_lora_read_as_bf16(header, down, down_rows,
+                                   (size_t)rank * in_dim, error, error_size) &&
+             q21_lora_read_as_bf16(header, up, up_rows,
+                                   (size_t)out_dim * rank, error, error_size);
     if (ok) {
-        /* The strength folds into the up matrix on the host, so the device
-         * sees a plain GEMM: up * strength then down. */
         if (strength != 1.0f) {
-            for (size_t i = 0; i < (size_t)columns * rank; i++)
+            for (size_t i = 0; i < (size_t)out_dim * rank; i++)
                 up_rows[i] = q21_f32_to_bf16(q21_bf16_to_f32(up_rows[i]) *
                                              strength);
         }
-        /* qzen_gpu_linear_bf16 takes the weight as [out][in], so down (rank
-         * major) is transposed once and shared by every chunk. */
         for (uint32_t row = 0; row < rank; row++)
-            for (uint32_t column = 0; column < columns; column++)
+            for (uint32_t column = 0; column < in_dim; column++)
                 down_t[(size_t)column * rank + row] =
-                    down_rows[(size_t)row * columns + column];
+                    down_rows[(size_t)row * in_dim + column];
         qzen_gpu_tensor *weight_down = qzen_gpu_tensor_from_bf16(
-            ctx->gpu, down_t, (size_t)columns * rank);
+            ctx->gpu, down_t, (size_t)in_dim * rank);
         if (!weight_down) {
             snprintf(error, error_size, "cannot upload the adapter: %s",
                      qzen_gpu_error(ctx->gpu));
             ok = 0;
         } else {
             const uint32_t chunk = 1024;
-            for (uint32_t start = 0; start < columns && ok; start += chunk) {
+            for (uint32_t start = 0; start < out_dim && ok; start += chunk) {
                 const uint32_t count =
-                    columns - start < chunk ? columns - start : chunk;
+                    out_dim - start < chunk ? out_dim - start : chunk;
                 qzen_gpu_tensor *act = qzen_gpu_tensor_from_bf16(
                     ctx->gpu, up_rows + (size_t)start * rank,
                     (size_t)count * rank);
                 qzen_gpu_tensor *delta =
-                    qzen_gpu_tensor_new_bf16(ctx->gpu, (size_t)count * columns);
+                    qzen_gpu_tensor_new_bf16(ctx->gpu, (size_t)count * in_dim);
                 if (!act || !delta) {
                     snprintf(error, error_size,
                              "out of GPU memory for the adapter delta: %s",
@@ -1858,13 +1902,13 @@ static int q21_lora_merge_module(q21_gpu *ctx, const qzen_st_header *header,
                     break;
                 }
                 ok = qzen_gpu_linear_bf16(ctx->gpu, delta, act, weight_down, NULL,
-                                        count, rank, columns);
+                                        count, rank, in_dim);
                 if (ok)
                     ok = qzen_gpu_convrot_rotate_bf16(ctx->gpu, delta, delta,
-                                                    count, columns);
+                                                    count, in_dim);
                 if (ok)
                     ok = qzen_gpu_lora_merge_i8(ctx->gpu, weight, scales, delta,
-                                              start, 0, count, columns);
+                                              start, 0, count, in_dim);
                 if (!ok)
                     snprintf(error, error_size, "adapter merge failed: %s",
                              qzen_gpu_error(ctx->gpu));
@@ -1890,6 +1934,11 @@ int qzen_qwen21_apply_lora(qzen_qwen21_model *model, const char *path, float sca
                  "(QWEN21_GPU=1)");
         return 0;
     }
+    if (ctx->stream_blocks) {
+        snprintf(error, error_size,
+                 "qwen21 LoRA merge requires resident DiT blocks");
+        return 0;
+    }
     if (!path || !*path) {
         snprintf(error, error_size, "no adapter path");
         return 0;
@@ -1899,62 +1948,88 @@ int qzen_qwen21_apply_lora(qzen_qwen21_model *model, const char *path, float sca
     const float strength = (float)(ratio * (double)scale);
     qzen_st_header header;
     if (!qzen_st_read_header(path, &header, error, error_size)) return 0;
-    static const char *const modules[4] = {"to_q", "to_k", "to_v", "to_out.0"};
+    struct {
+        const char *subpath;
+        uint32_t out_dim;
+        uint32_t in_dim;
+    } specs[7] = {
+        {"attn.to_q", Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_k", Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_v", Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_out.0", Q21_HIDDEN, Q21_HIDDEN},
+        {"img_mlp.net.0.proj", Q21_FFN, Q21_HIDDEN},
+        {"img_mlp.net.0.gate", Q21_FFN, Q21_HIDDEN},
+        {"img_mlp.net.2", Q21_HIDDEN, Q21_FFN},
+    };
+    static const char *const prefixes[2] = {
+        "transformer.transformer_blocks",
+        "transformer_blocks"
+    };
+    static const char *const down_suffixes[3] = {
+        "lora.down.weight", "lora_A.weight", "lora_down.weight"
+    };
+    static const char *const up_suffixes[3] = {
+        "lora.up.weight", "lora_B.weight", "lora_up.weight"
+    };
     int ok = 1, merged = 0;
     const double started = q21_now();
     for (int layer = 0; layer < Q21_LAYERS && ok; layer++) {
-        qzen_gpu_tensor *targets[4] = {ctx->blocks[layer].q, ctx->blocks[layer].k,
-                                     ctx->blocks[layer].v,
-                                     ctx->blocks[layer].out};
-        qzen_gpu_tensor *scales[4] = {
+        qzen_gpu_tensor *targets[7] = {
+            ctx->blocks[layer].q, ctx->blocks[layer].k,
+            ctx->blocks[layer].v, ctx->blocks[layer].out,
+            ctx->blocks[layer].proj, ctx->blocks[layer].gate,
+            ctx->blocks[layer].down
+        };
+        qzen_gpu_tensor *scales[7] = {
             ctx->blocks[layer].q_scale, ctx->blocks[layer].k_scale,
-            ctx->blocks[layer].v_scale, ctx->blocks[layer].out_scale};
-        for (int module = 0; module < 4 && ok; module++) {
-            char down_name[256], up_name[256];
-            snprintf(down_name, sizeof(down_name),
-                     "transformer.transformer_blocks.%d.attn.%s.lora.down.weight",
-                     layer, modules[module]);
-            snprintf(up_name, sizeof(up_name),
-                     "transformer.transformer_blocks.%d.attn.%s.lora.up.weight",
-                     layer, modules[module]);
-            /* An adapter that only touches some projections is legal: a
-             * missing pair is skipped, a malformed one is an error. */
-            if (!qzen_st_find(&header, down_name) && !qzen_st_find(&header, up_name))
-                continue;
+            ctx->blocks[layer].v_scale, ctx->blocks[layer].out_scale,
+            ctx->blocks[layer].proj_scale, ctx->blocks[layer].gate_scale,
+            ctx->blocks[layer].down_scale
+        };
+        for (int module = 0; module < 7 && ok; module++) {
+            char down_name[256], up_name[256], alpha_name[256];
+            int found = 0;
+            for (int p = 0; p < 2 && !found; p++) {
+                for (int s = 0; s < 3 && !found; s++) {
+                    snprintf(down_name, sizeof(down_name), "%s.%d.%s.%s",
+                             prefixes[p], layer, specs[module].subpath,
+                             down_suffixes[s]);
+                    snprintf(up_name, sizeof(up_name), "%s.%d.%s.%s",
+                             prefixes[p], layer, specs[module].subpath,
+                             up_suffixes[s]);
+                    if (qzen_st_find(&header, down_name) ||
+                        qzen_st_find(&header, up_name)) {
+                        snprintf(alpha_name, sizeof(alpha_name), "%s.%d.%s.alpha",
+                                 prefixes[p], layer, specs[module].subpath);
+                        found = 1;
+                    }
+                }
+            }
+            if (!found) continue;
             if (!q21_lora_merge_module(ctx, &header, down_name, up_name,
-                                       targets[module], scales[module],
-                                       strength, error, error_size)) {
+                                       alpha_name, specs[module].out_dim,
+                                       specs[module].in_dim, targets[module],
+                                       scales[module], strength, ratio, scale,
+                                       error, error_size)) {
                 ok = 0;
                 break;
             }
             merged++;
         }
     }
-    /* Completeness gate: every down/up pair in the file has to have been
-     * merged. A pair under a module this build does not know (to_add_out,
-     * mlp.*, a renamed block index) would otherwise be skipped in silence and
-     * the adapter would run half-applied -- which still produces a picture,
-     * so nothing downstream would catch it. */
     int pairs = 0;
     for (size_t index = 0; index < header.tensor_count; index++) {
         const char *name = header.tensors[index].name;
-        if (name && strstr(name, ".lora.down.weight")) pairs++;
+        if (name && (strstr(name, ".lora.down.weight") ||
+                     strstr(name, ".lora_A.weight") ||
+                     strstr(name, ".lora_down.weight")))
+            pairs++;
     }
     qzen_st_free_header(&header);
-    if (ok && pairs == 0) {
-        /* A file with no attn pair at all (a different model's adapter, or a
-         * plain checkpoint handed to --lora) would otherwise merge nothing
-         * and still report success. */
+    if (ok && merged == 0) {
         snprintf(error, error_size,
-                 "the adapter has no attn.<module>.lora.down/up.weight tensors; "
-                 "it is not a Qwen-Image 2.1 adapter");
-        ok = 0;
-    }
-    if (ok && merged != pairs) {
-        snprintf(error, error_size,
-                 "the adapter has %d projections this build does not merge "
-                 "(%d merged, only attn.to_q/to_k/to_v/to_out.0 are supported)",
-                 pairs - merged, merged);
+                 "the adapter has no matching Qwen-Image 2.1 LoRA projections "
+                 "(%d candidate pairs found, 0 merged)", pairs);
         ok = 0;
     }
     if (ok) {

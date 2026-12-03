@@ -594,13 +594,13 @@ int qzen_qwen21_vae_decode_ex(qzen_qwen21_vae *vae, const float *latent,
         /* a and b are still sized for the mid block (1152 * latent plane); the
          * tail runs at 144 * output plane, which is up to 32x larger. */
         float *grown_a = realloc(a, count * sizeof(float));
+        if (grown_a) a = grown_a;
         float *grown_b = realloc(b, count * sizeof(float));
+        if (grown_b) b = grown_b;
         if (!grown_a || !grown_b) {
             snprintf(error, error_size, "out of memory for the decode tail");
             goto done;
         }
-        a = grown_a;
-        b = grown_b;
         q21_vae_rms(x, last, current_h, current_w, vae->norm_out_gamma, NULL, a);
         q21_vae_stage_log("norm_out", a, count);
         q21_vae_silu(a, count);
@@ -856,9 +856,11 @@ int qzen_qwen21_vae_encode(qzen_qwen21_vae *vae, const unsigned char *rgb, int h
     {
         const size_t plane = (size_t)h * w;
         const size_t count = (size_t)Q21_ENC_WIDE * plane;
-        b = realloc(b, count * sizeof(float));
-        scratch = realloc(scratch, count * sizeof(float));
-        if (!b || !scratch) {
+        float *grown_b = realloc(b, count * sizeof(float));
+        if (grown_b) b = grown_b;
+        float *grown_scratch = realloc(scratch, count * sizeof(float));
+        if (grown_scratch) scratch = grown_scratch;
+        if (!grown_b || !grown_scratch) {
             snprintf(error, error_size, "out of memory for the encode mid block");
             goto done;
         }
@@ -1100,20 +1102,16 @@ static int q21_gpu_resnet_forward(qzen_gpu *gpu, const q21_gpu_resnet *res,
                               "resnet identity", gpu, error, error_size)) {
         return 0;
     }
-    if (!q21_gpu_check(qzen_gpu_vae_rms_chw_f32(gpu, normed, input, res->gamma1,
-                                              in_c, height, width),
-                       "resnet norm1", gpu, error, error_size) ||
-        !q21_gpu_check(qzen_gpu_silu_f32(gpu, normed, normed, (uint32_t)in_count),
-                       "resnet silu1", gpu, error, error_size) ||
+    if (!q21_gpu_check(qzen_gpu_rms_norm_silu_f32(gpu, normed, input, res->gamma1,
+                                                  in_c, 1, height, width, 1),
+                       "resnet norm1+silu1", gpu, error, error_size) ||
         !q21_gpu_check(qzen_gpu_conv2d_f32(gpu, scratch, normed, res->conv1.weight,
                                          res->conv1.bias, out_c, in_c, height,
                                          width, 3, 1),
                        "resnet conv1", gpu, error, error_size) ||
-        !q21_gpu_check(qzen_gpu_vae_rms_chw_f32(gpu, normed, scratch, res->gamma2,
-                                              out_c, height, width),
-                       "resnet norm2", gpu, error, error_size) ||
-        !q21_gpu_check(qzen_gpu_silu_f32(gpu, normed, normed, (uint32_t)out_count),
-                       "resnet silu2", gpu, error, error_size) ||
+        !q21_gpu_check(qzen_gpu_rms_norm_silu_f32(gpu, normed, scratch, res->gamma2,
+                                                  out_c, 1, height, width, 1),
+                       "resnet norm2+silu2", gpu, error, error_size) ||
         !q21_gpu_check(qzen_gpu_conv2d_f32(gpu, scratch, normed, res->conv2.weight,
                                          res->conv2.bias, out_c, out_c, height,
                                          width, 3, 1),
@@ -1347,16 +1345,13 @@ static int q21_vae_gpu_decode(qzen_qwen21_vae *vae, q21_vae_gpu *state,
         q = spent;
     }
 
-    /* norm_out RMS(144) -> SiLU -> conv_out 4 channels. */
+    /* norm_out RMS(144) + SiLU (fused) -> conv_out 4 channels. */
     {
         const size_t pixels = (size_t)h * w;
-        if (!q21_gpu_check(qzen_gpu_vae_rms_chw_f32(gpu, normed, p,
-                                                  state->norm_out_gamma, last_c,
-                                                  h, w),
-                           "decoder.norm_out", gpu, error, error_size) ||
-            !q21_gpu_check(qzen_gpu_silu_f32(gpu, normed, normed,
-                                           (uint32_t)((size_t)last_c * pixels)),
-                           "decoder.norm_out silu", gpu, error, error_size) ||
+        if (!q21_gpu_check(qzen_gpu_rms_norm_silu_f32(gpu, normed, p,
+                                                      state->norm_out_gamma,
+                                                      last_c, 1, h, w, 1),
+                           "decoder.norm_out+silu", gpu, error, error_size) ||
             !q21_gpu_check(qzen_gpu_conv2d_f32(gpu, scratch, normed,
                                              state->conv_out.weight,
                                              state->conv_out.bias, 4, last_c,
@@ -1474,8 +1469,9 @@ static int q21_vae_stats_load(qzen_qwen21_vae *vae, const char *checkpoint, char
                               size_t error_size) {
     char path[1024];
     snprintf(path, sizeof(path), "%s", checkpoint);
-    char *slash = strrchr(path, '/');
-    if (!slash) slash = strrchr(path, '\\');
+    char *fwd = strrchr(path, '/');
+    char *back = strrchr(path, '\\');
+    char *slash = (fwd && back) ? (fwd > back ? fwd : back) : (fwd ? fwd : back);
     if (!slash) {
         snprintf(error, error_size, "%s: no directory for vae_config.json", checkpoint);
         return 0;
@@ -1486,8 +1482,17 @@ static int q21_vae_stats_load(qzen_qwen21_vae *vae, const char *checkpoint, char
         snprintf(error, error_size, "%s: cannot read the VAE config", path);
         return 0;
     }
-    fseek(file, 0, SEEK_END);
+    if (fseek(file, 0, SEEK_END) != 0) {
+        fclose(file);
+        snprintf(error, error_size, "%s: cannot seek VAE config", path);
+        return 0;
+    }
     long length = ftell(file);
+    if (length <= 0 || length > (16L << 20)) {
+        fclose(file);
+        snprintf(error, error_size, "%s: invalid VAE config size", path);
+        return 0;
+    }
     fseek(file, 0, SEEK_SET);
     char *text = malloc((size_t)length + 1);
     if (!text) {

@@ -41,6 +41,10 @@ public sealed class NativeConfigScopeTests : IDisposable
         Qwen21LoraDirectory = $"/packs/loras-{suffix}",
         ZImageNunchakuDirectory = $"/packs/nunchaku-{suffix}",
         ZImageControlDirectory = $"/packs/zimage-control-{suffix}",
+        ZImageDitDirectory = $"/packs/zimage-dit-{suffix}",
+        ZImageVaeDirectory = $"/packs/zimage-vae-{suffix}",
+        ZImageTextDirectory = $"/packs/zimage-text-{suffix}",
+        ZImageTokenizerPath = $"/packs/zimage-tok-{suffix}.json",
     };
 
     private static void SetAmbient(string prefix)
@@ -94,6 +98,14 @@ public sealed class NativeConfigScopeTests : IDisposable
                 Environment.GetEnvironmentVariable(QziConfig.NunchakuDirectoryVariable));
             Assert.Equal("/packs/zimage-control-scoped",
                 Environment.GetEnvironmentVariable(QziConfig.ZImageControlDirectoryVariable));
+            Assert.Equal("/packs/zimage-dit-scoped",
+                Environment.GetEnvironmentVariable(QziConfig.ZImageDitDirectoryVariable));
+            Assert.Equal("/packs/zimage-vae-scoped",
+                Environment.GetEnvironmentVariable(QziConfig.ZImageVaeDirectoryVariable));
+            Assert.Equal("/packs/zimage-text-scoped",
+                Environment.GetEnvironmentVariable(QziConfig.ZImageTextDirectoryVariable));
+            Assert.Equal("/packs/zimage-tok-scoped.json",
+                Environment.GetEnvironmentVariable(QziConfig.ZImageTokenizerPathVariable));
             Assert.Equal("/cache/scoped",
                 Environment.GetEnvironmentVariable(QziConfig.ModelCacheVariable));
         }

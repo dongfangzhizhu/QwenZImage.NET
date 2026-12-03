@@ -45,12 +45,15 @@ static uint16_t f32_to_bf16_rn(float value) {
     return (uint16_t)(bits >> 16);
 }
 
+/* OCP / PyTorch float8_e4m3fn: NO infinities; only exp==15 && mant==7
+ * (0x7F / 0xFF) is NaN. Values with exp==15 and mant==0..6 are finite normal
+ * numbers +-256, +-288, +-320, +-352, +-384, +-416, +-448. */
 static float fp8_e4m3_to_f32(uint8_t byte) {
     int sign = (byte & 0x80) ? -1 : 1;
     int exp = (byte >> 3) & 0x0F;
     int mant = byte & 0x07;
     if (exp == 0) return sign * ldexpf((float)mant / 8.0f, -6); /* subnormal */
-    if (exp == 15) return mant == 6 ? sign * NAN : sign * INFINITY; /* NaN/Inf */
+    if (exp == 15 && mant == 7) return sign * NAN;
     return sign * ldexpf(1.0f + (float)mant / 8.0f, exp - 7);
 }
 
@@ -63,12 +66,14 @@ static float fp8_e5m2_to_f32(uint8_t byte) {
     return sign * ldexpf(1.0f + (float)mant / 4.0f, exp - 15);
 }
 
-/* Locate an optional FP8 scale for `name`. Returns 1 and sets *scale when a
- * sibling tensor is found; otherwise 0 and *scale = 1 (no scale). */
-static int fp8_scale_for(const qzen_weight_store *store, const char *name,
-                         float *scale, char *error, size_t error_size) {
-    *scale = 1.0f;
-    /* Convention A: "<base>.weight_scale" or "<base>_scale" */
+/* Decode an FP8 tensor payload `raw` of shape [rows, cols] (or 1D [rows]) into
+ * `floats`, applying optional per-tensor, per-row, or 128x128 blockwise scale
+ * tensors (`weight_scale`, `weight_scale_inv`, `scale_weight`, `_scale`). */
+static int fp8_decode_scaled(const qzen_weight_store *store, const char *name,
+                             const qzen_st_tensor *tensor, const uint8_t *raw,
+                             float *floats, uint64_t elements,
+                             char *error, size_t error_size) {
+    int e5m2 = tensor->dtype == QZEN_DTYPE_F8_E5M2;
     char base[512];
     size_t length = strlen(name);
     size_t keep = length;
@@ -76,30 +81,73 @@ static int fp8_scale_for(const qzen_weight_store *store, const char *name,
     if (length >= sizeof(suffix) - 1 &&
         strcmp(name + length - (sizeof(suffix) - 1), suffix) == 0)
         keep -= sizeof(suffix) - 1;
-    if (keep >= sizeof(base)) return 1;
+    if (keep >= sizeof(base)) keep = sizeof(base) - 1;
     memcpy(base, name, keep);
     base[keep] = '\0';
-    const char *candidates[4];
-    char a[512], b[512];
-    snprintf(a, sizeof(a), "%s.weight_scale", base);
-    snprintf(b, sizeof(b), "%s_scale", name);
-    candidates[0] = a; candidates[1] = b; candidates[2] = name; candidates[3] = NULL;
-    for (int i = 0; i < 3; i++) {
-        const qzen_st_header *header = NULL;
-        const qzen_st_tensor *tensor = qzen_weight_find(store, candidates[i], &header);
-        if (!tensor) continue;
-        if (tensor->dtype != QZEN_DTYPE_F32 &&
-            tensor->dtype != QZEN_DTYPE_BF16 &&
-            tensor->dtype != QZEN_DTYPE_F16)
+
+    char c0[544], c1[544], c2[544], c3[544];
+    snprintf(c0, sizeof(c0), "%s.weight_scale_inv", base);
+    snprintf(c1, sizeof(c1), "%s.weight_scale", base);
+    snprintf(c2, sizeof(c2), "%s.scale_weight", base);
+    snprintf(c3, sizeof(c3), "%s_scale", name);
+    const char *candidates[4] = {c0, c1, c2, c3};
+
+    float *scale_vals = NULL;
+    const qzen_st_tensor *scale_t = NULL;
+    for (int i = 0; i < 4; i++) {
+        const qzen_st_header *sh = NULL;
+        const qzen_st_tensor *st = qzen_weight_find(store, candidates[i], &sh);
+        if (!st) continue;
+        if (st->dtype != QZEN_DTYPE_F32 &&
+            st->dtype != QZEN_DTYPE_BF16 &&
+            st->dtype != QZEN_DTYPE_F16)
             continue;
-        float *values = NULL;
-        if (qzen_st_read_f32(header, tensor, NULL, NULL, &values,
-                             error, error_size) && values) {
-            *scale = values[0]; /* per-tensor scale: first element */
-            free(values);
+        if (qzen_st_read_f32(sh, st, NULL, NULL, &scale_vals,
+                             error, error_size) && scale_vals) {
+            scale_t = st;
+            break;
         }
-        return 1;
     }
+
+    uint64_t rows = (tensor->ndim >= 1) ? tensor->shape[0] : elements;
+    uint64_t cols = (tensor->ndim >= 2) ? tensor->shape[1] : 1;
+    uint64_t s_elems = 1;
+    if (scale_t) {
+        for (int d = 0; d < scale_t->ndim; d++) s_elems *= scale_t->shape[d];
+    }
+
+    if (!scale_vals || s_elems == 1) {
+        float s = scale_vals ? scale_vals[0] : 1.0f;
+        for (size_t i = 0; i < (size_t)elements; i++)
+            floats[i] = (e5m2 ? fp8_e5m2_to_f32(raw[i]) : fp8_e4m3_to_f32(raw[i])) * s;
+    } else if (tensor->ndim == 2 && scale_t->ndim == 2 &&
+               scale_t->shape[0] == (rows + 127u) / 128u &&
+               scale_t->shape[1] == (cols + 127u) / 128u) {
+        /* 128x128 blockwise FP8 scaling (DeepSeek / ComfyUI / WanGP style). */
+        uint64_t bc = scale_t->shape[1];
+        for (uint64_t r = 0; r < rows; r++) {
+            uint64_t br = r / 128u;
+            for (uint64_t c = 0; c < cols; c++) {
+                float s = scale_vals[br * bc + (c / 128u)];
+                size_t idx = (size_t)(r * cols + c);
+                floats[idx] = (e5m2 ? fp8_e5m2_to_f32(raw[idx]) : fp8_e4m3_to_f32(raw[idx])) * s;
+            }
+        }
+    } else if (s_elems == rows) {
+        /* Per-row scaling [rows] or [rows, 1]. */
+        for (uint64_t r = 0; r < rows; r++) {
+            float s = scale_vals[r];
+            for (uint64_t c = 0; c < cols; c++) {
+                size_t idx = (size_t)(r * cols + c);
+                floats[idx] = (e5m2 ? fp8_e5m2_to_f32(raw[idx]) : fp8_e4m3_to_f32(raw[idx])) * s;
+            }
+        }
+    } else {
+        float s = scale_vals[0];
+        for (size_t i = 0; i < (size_t)elements; i++)
+            floats[i] = (e5m2 ? fp8_e5m2_to_f32(raw[i]) : fp8_e4m3_to_f32(raw[i])) * s;
+    }
+    free(scale_vals);
     return 1;
 }
 
@@ -413,14 +461,11 @@ static qzen_gpu_tensor *load_tensor(const qzen_weight_store *store, qzen_gpu *gp
         }
         int ok = qzen_st_read_data(header, tensor, raw, (size_t)elements,
                                    error, error_size);
-        float scale = 1.0f;
-        if (ok) fp8_scale_for(store, name, &scale, error, error_size);
         if (ok) {
-            int e5m2 = tensor->dtype == QZEN_DTYPE_F8_E5M2;
-            for (size_t i = 0; i < (size_t)elements; i++) {
-                floats[i] = (e5m2 ? fp8_e5m2_to_f32(raw[i])
-                                  : fp8_e4m3_to_f32(raw[i])) * scale;
-            }
+            ok = fp8_decode_scaled(store, name, tensor, raw, floats, elements,
+                                   error, error_size);
+        }
+        if (ok) {
             if (dtype == QZEN_DTYPE_BF16) {
                 for (size_t i = 0; i < (size_t)elements; i++)
                     halves[i] = f32_to_bf16_rn(floats[i]);
@@ -432,6 +477,39 @@ static qzen_gpu_tensor *load_tensor(const qzen_weight_store *store, qzen_gpu *gp
         free(raw); free(floats); free(halves);
         if (!result && !(error && *error))
             fail(error, error_size, "cannot upload decoded FP8 weight %s: %s",
+                 name, qzen_gpu_error(gpu));
+        return result;
+    }
+    if (store->gguf) {
+        /* For GGUF stores, tensor->file_offset is the GGUF tensor index, NOT a
+         * byte offset. Dequantize via qzen_st_read_data / qzi_gguf instead. */
+        if (dtype == QZEN_DTYPE_BF16) {
+            uint16_t *halves = malloc((size_t)elements * sizeof(uint16_t));
+            if (!halves) {
+                fail(error, error_size, "out of memory reading GGUF weight %s", name);
+                return NULL;
+            }
+            if (qzen_st_read_data(header, tensor, halves,
+                                  (size_t)elements * sizeof(uint16_t),
+                                  error, error_size)) {
+                result = qzen_gpu_tensor_from_bf16(gpu, halves, (size_t)elements);
+            }
+            free(halves);
+        } else {
+            float *floats = malloc((size_t)elements * sizeof(float));
+            if (!floats) {
+                fail(error, error_size, "out of memory reading GGUF weight %s", name);
+                return NULL;
+            }
+            if (qzen_st_read_data(header, tensor, floats,
+                                  (size_t)elements * sizeof(float),
+                                  error, error_size)) {
+                result = qzen_gpu_tensor_from_f32(gpu, floats, (size_t)elements);
+            }
+            free(floats);
+        }
+        if (!result && !(error && *error))
+            fail(error, error_size, "cannot upload GGUF weight %s: %s",
                  name, qzen_gpu_error(gpu));
         return result;
     }
@@ -500,13 +578,9 @@ static int read_auto(const qzen_weight_store *store, const char *name,
         else {
             ok = qzen_st_read_data(header, tensor, raw, (size_t)elements,
                                    error, error_size);
-            float scale = 1.0f;
-            if (ok) fp8_scale_for(store, name, &scale, error, error_size);
             if (ok) {
-                int e5m2 = tensor->dtype == QZEN_DTYPE_F8_E5M2;
-                for (size_t i = 0; i < (size_t)elements; i++)
-                    floats[i] = (e5m2 ? fp8_e5m2_to_f32(raw[i])
-                                      : fp8_e4m3_to_f32(raw[i])) * scale;
+                ok = fp8_decode_scaled(store, name, tensor, raw, floats, elements,
+                                       error, error_size);
             }
             free(raw);
         }

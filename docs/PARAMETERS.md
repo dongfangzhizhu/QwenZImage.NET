@@ -74,7 +74,7 @@
 | `masking_strength`（有 `mask`） | `0.0f` | `1.0f` |
 | `masking_strength`（无 `mask`） | 必须恰好 `0.0f` | 保持 `0.0f`（不做遮罩恢复） |
 
-**非法值一律拒绝，不静默 coerce**：负数、NaN / Inf、`> 1.0`、`< 0.05`、无 mask 却带 `masking_strength`、`flags != 0`、缺 `reference_rgb`、参考图超限，均返回 `QZI_ERR_INVALID_ARGUMENT`。`.NET` 侧 `RequestValidator.Validate(Qwen21EditOptions)` 先于 native 调用执行同一套规则，避免把非法请求送进分钟级模型加载；能力探测失败（`SupportsImageEditing == false`）抛 `NotSupportedException`。
+**非法值一律拒绝，不静默 coerce**：负数、NaN / Inf、`> 1.0`、`< 0.05`、无 mask 却带 `masking_strength`、`flags != 0`、缺 `reference_rgb`、参考图超限，均返回 `QZI_ERR_INVALID_ARGUMENT`。`.NET` 侧 `RequestValidator.Validate(Qwen21EditOptions)` 先于 native 调用执行同一套规则，避免把非法请求送进分钟级模型加载；能力探测失败（`SupportsImageEditing == false`）抛 `QziException`（`QziStatus.Unsupported`）。
 
 ### 编辑语义与对齐 WanGP
 
@@ -103,7 +103,7 @@ WebUI 的等价字段见 [WEBUI.md](WEBUI.md)（`reference_image` / `mask_image`
 - **LanPaint**：训练-free 的 BiG-score Langevin 精修，插在每个 sampler 步之前，无需额外权重。它**必须有 `Mask`**、**与外扩互斥**（WanGP 对 instruction outpainting 会禁用 LanPaint），并把 `denoising_strength` 与 `masking_strength` 都强制为 `1.0`。为避免静默覆盖调用方意图，托管侧若显式传了非 `1.0` 的 `Strength` / `MaskingStrength` 就直接报 `ArgumentException`；native 侧 `qzi_normalize_qwen21_edit_ex()` 归一化时统一置 `1.0`，两个后端看到同一组有效值。
 - **RGBA**：VAE decoder 的 `conv_out` 本来就是 `144→4`，第 4 通道此前被丢弃；`rgba != 0` 时用与 RGB 相同的 `clamp + (x+1)*127.5` 量化保留它，写成 RGBA PNG。CPU 与 CUDA 两条解码路径共用同一个量化函数。
 
-native 侧 `qzi_validate_qwen21_edit_ex()` 先复用 `qzi_validate_qwen21_edit()` 校验内嵌的普通请求，再检查 `flags`、四边距的 32 像素对齐与残余源矩形、`model_mode` 白名单、LanPaint 的 mask 要求与外扩互斥、`rgba ∈ {0,1}`；非法值一律返回 `QZI_ERR_INVALID_ARGUMENT`，不静默 coerce。`.NET` 侧 `RequestValidator.Validate(Qwen21EditExOptions)` 在 native 之前执行同一套规则（含 `RequestValidator.OutpaintAlignment = 32`）；老 native 库缺第三个能力时 `SupportsAdvancedEditing == false`，调用抛 `NotSupportedException`（`QZI_ERR_UNSUPPORTED`）。
+native 侧 `qzi_validate_qwen21_edit_ex()` 先复用 `qzi_validate_qwen21_edit()` 校验内嵌的普通请求，再检查 `flags`、四边距的 32 像素对齐与残余源矩形、`model_mode` 白名单、LanPaint 的 mask 要求与外扩互斥、`rgba ∈ {0,1}`；非法值一律返回 `QZI_ERR_INVALID_ARGUMENT`，不静默 coerce。`.NET` 侧 `RequestValidator.Validate(Qwen21EditExOptions)` 在 native 之前执行同一套规则（含 `RequestValidator.OutpaintAlignment = 32`）；老 native 库缺第三个能力时 `SupportsAdvancedEditing == false`，调用抛 `QziException`（`QziStatus.Unsupported`）。
 
 能力探测比普通编辑多一层依赖：`Qwen21EditExOptions` 内嵌了普通编辑请求，因此 `AbiGuard` 要求 `SupportsImageEditing` **与** `qzi_abi_features() & 0x4`、`qzi_qwen21_edit_ex_layout()` 尺寸比对、`qzi_generate_qwen21_edit_ex` 导出四者全部通过才报告支持。WebUI 里只要出现任一高级字段（`margin_*` / `model_mode` / `rgba`），`RequestMapper` 就把普通编辑作业升级成 `Qwen21EditExOptions`；全部字段都省略时仍走第二个增量扩展，旧库照样可用。
 
@@ -193,7 +193,7 @@ FP8 支持 `<base>.weight_scale` / `<name>_scale` sibling 标量；没有 scale 
 
 ## Z-Image ControlNet Union（`ZImageControlOptions`）
 
-`ZImageControlOptions` 继承 `ZImageOptions`，因此上表所有 t2i 规则（16 的倍数、checkpoint）继续适用；它用 Z-Image Turbo Fun **ControlNet Union 2.1** 的一张控制图条件化生成，对齐 WanGP 的 `z_image_control2_1`。对应 native 结构体 `qzi_zimage_control_request`（`base` + 控制字段），入口 `qzi_generate_zimage_control()`，`.NET` 侧 `GenerateZImageControl(Async)`；老 native 库缺该能力时 `SupportsControlNet == false`，调用抛 `NotSupportedException`。
+`ZImageControlOptions` 继承 `ZImageOptions`，因此上表所有 t2i 规则（16 的倍数、checkpoint）继续适用；它用 Z-Image Turbo Fun **ControlNet Union 2.1** 的一张控制图条件化生成，对齐 WanGP 的 `z_image_control2_1`。对应 native 结构体 `qzi_zimage_control_request`（`base` + 控制字段），入口 `qzi_generate_zimage_control()`，`.NET` 侧 `GenerateZImageControl(Async)`；老 native 库缺该能力时 `SupportsControlNet == false`，调用抛 `QziException`（`QziStatus.Unsupported`）。
 
 | 字段 | 默认值 | 规则 |
 | --- | --- | --- |

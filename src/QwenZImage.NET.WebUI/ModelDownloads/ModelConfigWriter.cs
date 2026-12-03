@@ -73,6 +73,18 @@ public static class ModelConfigWriter
             if (!string.IsNullOrWhiteSpace(value))
                 active.Add($"{group.EnvironmentVariable} overrides {group.ConfigKey}");
         }
+        foreach ((string envVar, string key) in new[]
+        {
+            (QziConfig.ZImageDitDirectoryVariable, "zimage_dit_dir"),
+            (QziConfig.ZImageVaeDirectoryVariable, "zimage_vae_dir"),
+            (QziConfig.ZImageTextDirectoryVariable, "zimage_text_dir"),
+            (QziConfig.ZImageTokenizerPathVariable, "zimage_tokenizer_path"),
+            (QziConfig.MemoryProfileVariable, "memory_profile")
+        })
+        {
+            if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(envVar)))
+                active.Add($"{envVar} overrides {key}");
+        }
         if (config.ModelOverrideActive)
             active.Add("--models / QZI_MODEL_DIR overrides qwen21_dir and zimage_dir");
         return active;

@@ -24,6 +24,10 @@ public sealed class QziGenerationQueue : IDisposable
         });
     private readonly ConcurrentDictionary<long, QziJob> _jobs = new();
     private readonly ConcurrentDictionary<int, Channel<QziJob>> _subscribers = new();
+    private readonly object _idleLock = new();
+    private TaskCompletionSource<bool> _idleSignal =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int _activeCount;
     private readonly Task _dispatcher;
     private long _nextId;
     private int _subscriberKey;
@@ -67,16 +71,33 @@ public sealed class QziGenerationQueue : IDisposable
     public bool Cancel(long id)
     {
         if (!_jobs.TryGetValue(id, out QziJob? job)) return false;
-        if (job.IsTerminal) return false;
-        if (job.State == QziJobState.Queued)
+        CancellationTokenSource? cts;
+        bool transitionedQueued = false;
+        bool decremented = false;
+        lock (job.SyncRoot)
         {
-            job.State = QziJobState.Cancelled;
-            job.FinishedAt = DateTimeOffset.UtcNow;
-            job.Cancellation?.Cancel();
-            Publish(job);
-            return true;
+            if (job.IsTerminal) return false;
+            cts = job.Cancellation;
+            if (job.State == QziJobState.Queued)
+            {
+                job.State = QziJobState.Cancelled;
+                job.FinishedAt = DateTimeOffset.UtcNow;
+                job.Cancellation = null;
+                transitionedQueued = true;
+                decremented = job.TryMarkTerminalCounted();
+            }
         }
-        job.Cancellation?.Cancel();
+        if (cts is not null)
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+            if (transitionedQueued) cts.Dispose();
+        }
+        if (transitionedQueued)
+        {
+            Publish(job);
+            if (decremented) OnJobTerminal();
+        }
         return true;
     }
 
@@ -105,8 +126,13 @@ public sealed class QziGenerationQueue : IDisposable
     public IAsyncEnumerable<QziJob> WatchAsync(CancellationToken cancellationToken = default)
     {
         int key = Interlocked.Increment(ref _subscriberKey);
-        Channel<QziJob> channel = Channel.CreateUnbounded<QziJob>(
-            new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+        Channel<QziJob> channel = Channel.CreateBounded<QziJob>(
+            new BoundedChannelOptions(256)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest
+            });
         _subscribers[key] = channel;
         return DrainAsync(key, channel, cancellationToken);
     }
@@ -133,24 +159,51 @@ public sealed class QziGenerationQueue : IDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (_queue.Reader.TryPeek(out _))
+            Task waitTask;
+            lock (_idleLock)
             {
-                await Task.Delay(5, cancellationToken);
-                continue;
+                if (_activeCount == 0) return;
+                waitTask = _idleSignal.Task;
             }
-            if (_jobs.Values.All(j => j.IsTerminal)) return;
-            await Task.Delay(5, cancellationToken);
+            await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
-    /// <summary>Stops accepting new jobs.</summary>
+    /// <summary>Stops accepting new jobs and cancels active / pending ones.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
         _queue.Writer.TryComplete();
+        foreach (QziJob job in _jobs.Values)
+        {
+            CancellationTokenSource? cts;
+            lock (job.SyncRoot)
+            {
+                cts = job.Cancellation;
+            }
+            if (cts is not null)
+            {
+                try { cts.Cancel(); }
+                catch (ObjectDisposedException) { }
+            }
+        }
         foreach (Channel<QziJob> channel in _subscribers.Values)
             channel.Writer.TryComplete();
         GC.SuppressFinalize(this);
+    }
+
+    private void OnJobTerminal()
+    {
+        lock (_idleLock)
+        {
+            if (_activeCount > 0) _activeCount--;
+            if (_activeCount == 0)
+            {
+                _idleSignal.TrySetResult(true);
+                _idleSignal = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
     }
 
     private QziJob Enqueue(GenerationOptions options, long? retryOf)
@@ -158,8 +211,15 @@ public sealed class QziGenerationQueue : IDisposable
         long id = Interlocked.Increment(ref _nextId);
         QziJob job = new(id, options, retryOf) { Cancellation = new CancellationTokenSource() };
         _jobs[id] = job;
+        lock (_idleLock) _activeCount++;
         if (!_queue.Writer.TryWrite(job))
+        {
+            job.Cancellation.Dispose();
+            job.Cancellation = null;
+            _jobs.TryRemove(id, out _);
+            OnJobTerminal();
             throw new InvalidOperationException("The generation queue is closed.");
+        }
         Publish(job);
         return job;
     }
@@ -168,19 +228,43 @@ public sealed class QziGenerationQueue : IDisposable
     {
         await foreach (QziJob job in _queue.Reader.ReadAllAsync())
         {
-            if (job.State == QziJobState.Cancelled)
+            CancellationToken token;
+            bool skip;
+            bool skipDecremented = false;
+            CancellationTokenSource? skippedCts = null;
+            lock (job.SyncRoot)
             {
+                if (job.State == QziJobState.Cancelled)
+                {
+                    skip = true;
+                    skippedCts = job.Cancellation;
+                    job.Cancellation = null;
+                    skipDecremented = job.TryMarkTerminalCounted();
+                    token = CancellationToken.None;
+                }
+                else
+                {
+                    skip = false;
+                    job.State = QziJobState.Running;
+                    job.StartedAt = DateTimeOffset.UtcNow;
+                    token = job.Cancellation?.Token ?? CancellationToken.None;
+                }
+            }
+            if (skip)
+            {
+                skippedCts?.Dispose();
                 Publish(job);
+                if (skipDecremented) OnJobTerminal();
                 continue; // the engine is never called for a cancelled queued job
             }
-
-            job.State = QziJobState.Running;
-            job.StartedAt = DateTimeOffset.UtcNow;
             Publish(job);
 
-            CancellationToken token = job.Cancellation?.Token ?? CancellationToken.None;
             IProgress<GenerationProgress> progress = new SynchronousProgress<GenerationProgress>(
-                p => { job.LastProgress = p; Publish(job); });
+                p =>
+                {
+                    lock (job.SyncRoot) job.LastProgress = p;
+                    Publish(job);
+                });
 
             try
             {
@@ -188,29 +272,48 @@ public sealed class QziGenerationQueue : IDisposable
                     () => _executor.Generate(job.Request, progress, token), token);
                 if (_outputSink is not null)
                     await _outputSink(job, result, token);
-                job.OutputLength = result.Length;
-                job.Elapsed = result.Elapsed;
-                job.State = QziJobState.Done;
+                lock (job.SyncRoot)
+                {
+                    job.OutputLength = result.Length;
+                    job.Elapsed = result.Elapsed;
+                    job.State = QziJobState.Done;
+                }
             }
             catch (OperationCanceledException)
             {
-                job.State = QziJobState.Cancelled;
+                lock (job.SyncRoot) job.State = QziJobState.Cancelled;
             }
             catch (QziException ex)
             {
-                job.State = QziJobState.Error;
-                job.Error = ex.Message;
-                job.ErrorStatus = ex.Status;
+                lock (job.SyncRoot)
+                {
+                    job.State = QziJobState.Error;
+                    job.Error = ex.Message;
+                    job.ErrorStatus = ex.Status;
+                }
             }
             catch (Exception ex)
             {
-                job.State = QziJobState.Error;
-                job.Error = ex.Message;
+                lock (job.SyncRoot)
+                {
+                    job.State = QziJobState.Error;
+                    job.Error = ex.Message;
+                }
             }
             finally
             {
-                job.FinishedAt = DateTimeOffset.UtcNow;
+                CancellationTokenSource? cts;
+                bool decremented;
+                lock (job.SyncRoot)
+                {
+                    job.FinishedAt = DateTimeOffset.UtcNow;
+                    cts = job.Cancellation;
+                    job.Cancellation = null;
+                    decremented = job.TryMarkTerminalCounted();
+                }
+                cts?.Dispose();
                 Publish(job);
+                if (decremented) OnJobTerminal();
             }
         }
     }
@@ -225,9 +328,10 @@ public sealed class QziGenerationQueue : IDisposable
     /// </summary>
     private void Publish(QziJob job)
     {
+        QziJob snapshot = job.Snapshot();
         try
         {
-            JobChanged?.Invoke(this, job);
+            JobChanged?.Invoke(this, snapshot);
         }
         catch (Exception)
         {
@@ -237,7 +341,7 @@ public sealed class QziGenerationQueue : IDisposable
         {
             try
             {
-                channel.Writer.TryWrite(job);
+                channel.Writer.TryWrite(snapshot);
             }
             catch (Exception)
             {

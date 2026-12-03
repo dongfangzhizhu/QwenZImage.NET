@@ -47,6 +47,7 @@ typedef struct {
 qzen_gpu *qzen_gpu_create(const char *shader_source_path,
                       char *error, size_t error_size);
 void qzen_gpu_free(qzen_gpu *gpu);
+void qzen_gpu_set_pool_release_threshold(qzen_gpu *gpu, uint64_t bytes);
 int qzen_gpu_is_m5(const qzen_gpu *gpu);
 int qzen_gpu_has_nax_mlp(const qzen_gpu *gpu);
 int qzen_gpu_has_int8_mlp(const qzen_gpu *gpu);

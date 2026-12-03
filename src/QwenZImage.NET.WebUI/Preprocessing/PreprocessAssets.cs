@@ -118,7 +118,12 @@ public sealed class PreprocessAssets
         if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return null;
         try
         {
-            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file));
+            using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(file),
+                new JsonDocumentOptions
+                {
+                    CommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
             JsonElement root = doc.RootElement;
             string platform = OperatingSystem.IsWindows() ? "windows"
                             : OperatingSystem.IsLinux() ? "linux" : "osx";

@@ -278,10 +278,9 @@ int qzen_zimage_control_upload(qzen_zimage_control *control,
         return 0;
     }
 
-    if (!qzen_zimage_linear_upload(&control->embedder, zgu,
-                                   error, error_size))
-        goto failure;
-
+    /* Only the 15 control_layers and 2 control_noise_refiner transformer blocks
+     * execute on GPU; embedder / before_proj / after_proj run on CPU in
+     * zpipe_control_hints_compute(), so skipping their upload saves ~560 MiB VRAM. */
     for (uint32_t i = 0; i < control->layers; i++) {
         if (!qzen_zimage_block_upload(control->layer_blocks[i], zgu,
                                       error, error_size))
@@ -290,28 +289,6 @@ int qzen_zimage_control_upload(qzen_zimage_control *control,
     for (uint32_t i = 0; i < control->refiners; i++) {
         if (!qzen_zimage_block_upload(control->refiner_blocks[i], zgu,
                                       error, error_size))
-            goto failure;
-    }
-
-    /* Upload every projection that was actually loaded.  after_proj exists for
-     * all 17 blocks; before_proj only for index 0 of each group (the flag
-     * gates it), so no empty/zeroed Linear is ever handed to the uploader. */
-    for (uint32_t i = 0; i < control->layers; i++) {
-        if (!qzen_zimage_linear_upload(&control->layer_after[i], zgu,
-                                       error, error_size))
-            goto failure;
-        if (control->layer_has_before[i] &&
-            !qzen_zimage_linear_upload(&control->layer_before[i], zgu,
-                                       error, error_size))
-            goto failure;
-    }
-    for (uint32_t i = 0; i < control->refiners; i++) {
-        if (!qzen_zimage_linear_upload(&control->refiner_after[i], zgu,
-                                       error, error_size))
-            goto failure;
-        if (control->refiner_has_before[i] &&
-            !qzen_zimage_linear_upload(&control->refiner_before[i], zgu,
-                                       error, error_size))
             goto failure;
     }
 

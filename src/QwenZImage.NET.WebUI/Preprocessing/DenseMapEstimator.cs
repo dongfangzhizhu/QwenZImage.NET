@@ -21,8 +21,9 @@ internal sealed class DenseMapEstimator : IDisposable
 
     private readonly InferenceSession _session;
     private readonly string _inputName;
-    private readonly int _height;
-    private readonly int _width;
+    private readonly int _fixedHeight;
+    private readonly int _fixedWidth;
+    private readonly int _defaultSize;
     private readonly bool _imageNetNormalisation;
 
     public DenseMapEstimator(string path, bool imageNetNormalisation, int defaultSize = 518)
@@ -30,17 +31,45 @@ internal sealed class DenseMapEstimator : IDisposable
         _session = new InferenceSession(path);
         _inputName = _session.InputMetadata.Keys.First();
         int[] dims = _session.InputMetadata[_inputName].Dimensions;
-        _height = dims.Length >= 4 && dims[2] > 0 ? dims[2] : defaultSize;
-        _width = dims.Length >= 4 && dims[3] > 0 ? dims[3] : defaultSize;
+        _fixedHeight = dims.Length >= 4 && dims[2] > 0 ? dims[2] : 0;
+        _fixedWidth = dims.Length >= 4 && dims[3] > 0 ? dims[3] : 0;
+        _defaultSize = defaultSize;
         _imageNetNormalisation = imageNetNormalisation;
+    }
+
+    private void ResolveInputSize(int srcWidth, int srcHeight, out int inWidth, out int inHeight)
+    {
+        if (_fixedWidth > 0 && _fixedHeight > 0)
+        {
+            inWidth = _fixedWidth;
+            inHeight = _fixedHeight;
+            return;
+        }
+        // Dynamic ONNX exports (e.g. Depth Anything V2) expect ViT patch multiples
+        // of 14 while preserving the source image's aspect ratio instead of
+        // squashing non-square inputs to 518x518.
+        int align = _imageNetNormalisation ? 14 : 16;
+        float scale = _defaultSize / (float)Math.Max(1, Math.Min(srcWidth, srcHeight));
+        int w = Math.Max(align, (int)MathF.Round(srcWidth * scale / align) * align);
+        int h = Math.Max(align, (int)MathF.Round(srcHeight * scale / align) * align);
+        int maxDim = _defaultSize * 2;
+        if (w > maxDim || h > maxDim)
+        {
+            float clamp = maxDim / (float)Math.Max(w, h);
+            w = Math.Max(align, (int)MathF.Floor(w * clamp / align) * align);
+            h = Math.Max(align, (int)MathF.Floor(h * clamp / align) * align);
+        }
+        inWidth = _fixedWidth > 0 ? _fixedWidth : w;
+        inHeight = _fixedHeight > 0 ? _fixedHeight : h;
     }
 
     /// <summary>Runs the model and returns a one-channel 8-bit map.</summary>
     public byte[] Estimate(byte[] interleavedRgb, int width, int height,
                            bool invert = false, bool binarise = false)
     {
-        byte[] resized = RasterOps.ResizeRgb(interleavedRgb, width, height, _width, _height);
-        int plane = _width * _height;
+        ResolveInputSize(width, height, out int inWidth, out int inHeight);
+        byte[] resized = RasterOps.ResizeRgb(interleavedRgb, width, height, inWidth, inHeight);
+        int plane = inWidth * inHeight;
         float[] input = new float[checked(3 * plane)];
         for (int i = 0; i < plane; i++)
         for (int c = 0; c < 3; c++)
@@ -52,13 +81,13 @@ internal sealed class DenseMapEstimator : IDisposable
 
         using var results = _session.Run([
             NamedOnnxValue.CreateFromTensor(_inputName,
-                new DenseTensor<float>(input, [1, 3, _height, _width]))
+                new DenseTensor<float>(input, [1, 3, inHeight, inWidth]))
         ]);
         var first = results.First();
         float[] raw = first.AsEnumerable<float>().ToArray();
         int[] dims = first.AsTensor<float>().Dimensions.ToArray();
-        int outHeight = dims.Length >= 2 ? dims[^2] : _height;
-        int outWidth = dims.Length >= 2 ? dims[^1] : _width;
+        int outHeight = dims.Length >= 2 ? dims[^2] : inHeight;
+        int outWidth = dims.Length >= 2 ? dims[^1] : inWidth;
         if (outHeight <= 0 || outWidth <= 0 || raw.Length < outHeight * outWidth)
             throw new InvalidOperationException(
                 $"Unexpected ONNX dense-map output shape [{string.Join(",", dims)}].");

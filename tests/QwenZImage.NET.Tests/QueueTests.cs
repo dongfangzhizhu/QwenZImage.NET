@@ -133,4 +133,43 @@ public class QueueTests
         await reader.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(QziJobState.Done, states);
     }
+
+    [Fact]
+    public async Task WatchAsync_Delivers_Immutable_State_Snapshots_Under_Load()
+    {
+        var executor = new RecordingExecutor();
+        using var queue = new QziGenerationQueue(executor);
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(10));
+        IAsyncEnumerable<QziJob> watcher = queue.WatchAsync(cts.Token);
+
+        const int jobCount = 20;
+        var seen = new Dictionary<long, List<QziJobState>>();
+        Task reader = Task.Run(async () =>
+        {
+            int doneCount = 0;
+            await foreach (QziJob snapshot in watcher.WithCancellation(cts.Token))
+            {
+                if (!seen.TryGetValue(snapshot.Id, out List<QziJobState>? list))
+                {
+                    list = [];
+                    seen[snapshot.Id] = list;
+                }
+                list.Add(snapshot.State);
+                if (snapshot.State == QziJobState.Done && ++doneCount == jobCount) break;
+            }
+        }, cts.Token);
+
+        for (int i = 0; i < jobCount; i++)
+            queue.Submit(Request());
+
+        await queue.WaitForIdleAsync(cts.Token);
+        await reader.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(jobCount, seen.Count);
+        foreach (List<QziJobState> list in seen.Values)
+        {
+            Assert.Contains(QziJobState.Queued, list);
+            Assert.Contains(QziJobState.Running, list);
+            Assert.Equal(QziJobState.Done, list[^1]);
+        }
+    }
 }

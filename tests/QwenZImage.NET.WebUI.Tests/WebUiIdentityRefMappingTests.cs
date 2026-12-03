@@ -122,13 +122,37 @@ public class WebUiIdentityRefMappingTests
     }
 
     [Fact]
-    public void Local_Png_Paths_Are_Accepted_For_Scripted_Callers()
+    public void Local_Png_Paths_Are_Rejected_By_Default_Over_Http()
     {
+        string? prev = Environment.GetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable);
         string path = Path.Combine(Path.GetTempPath(),
             $"qzi-identity-{Guid.NewGuid():N}.png");
         File.WriteAllBytes(path, MakePng(2, 2, 2, new byte[2 * 2 * 3]));
         try
         {
+            Environment.SetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable, null);
+            GenerateRequest request = IdentityRequest(tweak: r => r.IdentityRefs = [path]);
+            ArgumentException ex = Assert.Throws<ArgumentException>(
+                () => RequestMapper.ToOptions(request));
+            Assert.Contains("disabled over the HTTP API", ex.Message);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable, prev);
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void Local_Png_Paths_Are_Accepted_When_Explicitly_Opted_In()
+    {
+        string? prev = Environment.GetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable);
+        string path = Path.Combine(Path.GetTempPath(),
+            $"qzi-identity-{Guid.NewGuid():N}.png");
+        File.WriteAllBytes(path, MakePng(2, 2, 2, new byte[2 * 2 * 3]));
+        try
+        {
+            Environment.SetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable, "1");
             GenerateRequest request = IdentityRequest(tweak: r => r.IdentityRefs = [path]);
             Qwen21IdentityRefOptions options = Assert.IsType<Qwen21IdentityRefOptions>(
                 RequestMapper.ToOptions(request));
@@ -137,6 +161,7 @@ public class WebUiIdentityRefMappingTests
         }
         finally
         {
+            Environment.SetEnvironmentVariable(RequestMapper.AllowLocalPathsVariable, prev);
             if (File.Exists(path)) File.Delete(path);
         }
     }

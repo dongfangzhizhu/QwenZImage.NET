@@ -225,10 +225,8 @@ public static class Qwen21IdentityRef
 /// exact capability gap this increment closes.
 /// </summary>
 /// <remarks>
-/// Uses the SAME 7B weights as text-to-image. The engine's condition-prefix DiT
-/// injection is the next engine milestone; the full ABI / managed / WebUI data
-/// path and the deterministic reference backend are already available, and the
-/// CUDA build reports an explicit "unsupported" until the engine lands.
+/// Uses the SAME 7B weights as text-to-image. Both the deterministic reference
+/// backend and the CUDA condition-prefix DiT backend support this entry point.
 /// <para>
 /// Derived from <see cref="QwenImageOptions"/> (not the edit options): the
 /// embedded native request is the ordinary t2i request, so the tier / steps /
@@ -262,11 +260,16 @@ public sealed record Qwen21IdentityRefOptions : QwenImageOptions
 
     /// <summary>The weight actually sent to the engine (never the 0 sentinel).</summary>
     public float EffectiveIdentityRefWeight =>
-        IdentityRefWeight ?? Qwen21IdentityRef.DefaultWeight;
+        (IdentityRefWeight is { } w && w > 0.0f) ? w : Qwen21IdentityRef.DefaultWeight;
 
-    /// <summary>The encode cap actually sent to the engine (never the 0 sentinel).</summary>
+    /// <summary>
+    /// The nominal encode cap when no low-VRAM memory profile overrides it.
+    /// When <see cref="ReferenceEncodeMaxSide"/> is <c>null</c> or <c>0</c>,
+    /// <see cref="QziClient"/> sends the C ABI sentinel <c>0</c> so the active
+    /// memory profile (e.g. 512 on LOW, 384 on LOWEST) can cap reference encoding.
+    /// </summary>
     public uint EffectiveReferenceEncodeMaxSide =>
-        ReferenceEncodeMaxSide ?? Qwen21IdentityRef.DefaultEncodeMaxSide;
+        (ReferenceEncodeMaxSide is { } cap && cap > 0u) ? cap : Qwen21IdentityRef.DefaultEncodeMaxSide;
 }
 
 /// <summary>

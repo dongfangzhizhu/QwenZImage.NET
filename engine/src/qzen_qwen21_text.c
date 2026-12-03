@@ -175,8 +175,9 @@ int qzen_qwen21_text_prompt(const char *prompt, char *out, size_t size, char *er
     return 1;
 }
 
-int qzen_qwen21_text_encode(const qzen_tokenizer *tokenizer, const char *prompt, uint32_t **ids,
-                          size_t *count, char *error, size_t error_size) {
+int qzen_qwen21_text_encode_full(const qzen_tokenizer *tokenizer, const char *prompt,
+                                 uint32_t **ids, size_t *count, size_t *drop_out,
+                                 char *error, size_t error_size) {
     if (!tokenizer || !ids || !count) {
         snprintf(error, error_size, "Qwen3-VL encode needs a tokenizer");
         return 0;
@@ -205,25 +206,39 @@ int qzen_qwen21_text_encode(const qzen_tokenizer *tokenizer, const char *prompt,
         qzen_tokenizer_ids_free(encoded);
         return 0;
     }
-    size_t kept = total - QZEN_QWEN21_TEXT_DROP;
+    *ids = encoded;
+    *count = total;
+    if (drop_out) *drop_out = QZEN_QWEN21_TEXT_DROP;
+    return 1;
+}
+
+int qzen_qwen21_text_encode(const qzen_tokenizer *tokenizer, const char *prompt, uint32_t **ids,
+                          size_t *count, char *error, size_t error_size) {
+    uint32_t *encoded = NULL;
+    size_t total = 0, drop = 0;
+    if (!qzen_qwen21_text_encode_full(tokenizer, prompt, &encoded, &total, &drop,
+                                      error, error_size))
+        return 0;
+    size_t kept = total - drop;
     uint32_t *trimmed = malloc(kept * sizeof(uint32_t));
     if (!trimmed) {
         snprintf(error, error_size, "out of memory for %zu prompt tokens", kept);
         qzen_tokenizer_ids_free(encoded);
         return 0;
     }
-    memcpy(trimmed, encoded + QZEN_QWEN21_TEXT_DROP, kept * sizeof(uint32_t));
+    memcpy(trimmed, encoded + drop, kept * sizeof(uint32_t));
     qzen_tokenizer_ids_free(encoded);
     *ids = trimmed;
     *count = kept;
     return 1;
 }
 
-int qzen_qwen21_text_encode_vision(const qzen_tokenizer *tokenizer,
-                                   const char *prompt, const int *pad_counts,
-                                   int image_count, uint32_t **ids, size_t *count,
-                                   int32_t **pad_pos, char *error,
-                                   size_t error_size) {
+int qzen_qwen21_text_encode_vision_full(const qzen_tokenizer *tokenizer,
+                                        const char *prompt, const int *pad_counts,
+                                        int image_count, uint32_t **ids,
+                                        size_t *count, int32_t **pad_pos,
+                                        size_t *drop_out, char *error,
+                                        size_t error_size) {
     if (!tokenizer || !prompt || !ids || !count || !pad_pos ||
         (image_count > 0 && !pad_counts)) {
         snprintf(error, error_size, "invalid visual prompt request");
@@ -273,39 +288,24 @@ int qzen_qwen21_text_encode_vision(const qzen_tokenizer *tokenizer,
         free(marks);
         return 0;
     }
-    size_t kept = total - QZEN_QWEN21_TEXT_DROP;
-    uint32_t *trimmed = malloc(kept * sizeof(*trimmed));
-    int32_t *trimmed_marks = malloc(kept * sizeof(*trimmed_marks));
-    if (!trimmed || !trimmed_marks) {
-        snprintf(error, error_size, "out of memory for visual prompt tokens");
-        free(trimmed); free(trimmed_marks);
+    int32_t *full_marks = malloc(total * sizeof(*full_marks));
+    if (!full_marks) {
+        snprintf(error, error_size, "out of memory for visual prompt positions");
         qzen_tokenizer_ids_free(encoded); free(marks);
         return 0;
     }
-    memcpy(trimmed, encoded + QZEN_QWEN21_TEXT_DROP, kept * sizeof(*trimmed));
     int slots = 0;
     for (size_t i = QZEN_QWEN21_TEXT_DROP; i < total; i++) {
         if (marks[i] >= 0) {
-            if (slots >= (int)kept) {
-                snprintf(error, error_size, "too many image pad slots");
-                free(trimmed); free(trimmed_marks);
+            if (slots >= (int)total || marks[i] < (int32_t)QZEN_QWEN21_TEXT_DROP ||
+                (size_t)marks[i] >= total) {
+                snprintf(error, error_size, "image pad slot %d is out of range",
+                         (int)marks[i]);
+                free(full_marks);
                 qzen_tokenizer_ids_free(encoded); free(marks);
                 return 0;
             }
-            /* marks[] indexes the full templated sequence; callers consume
-             * pad_pos[] against the system-prefix-trimmed ids[]. Forgetting
-             * this offset writes visual rows into ordinary text tokens and
-             * desynchronises the DiT image-pad mask. */
-            int32_t relative = marks[i] - (int32_t)QZEN_QWEN21_TEXT_DROP;
-            if (relative < 0 || (size_t)relative >= kept) {
-                snprintf(error, error_size,
-                         "image pad slot %d is outside the trimmed prompt",
-                         (int)relative);
-                free(trimmed); free(trimmed_marks);
-                qzen_tokenizer_ids_free(encoded); free(marks);
-                return 0;
-            }
-            trimmed_marks[slots++] = relative;
+            full_marks[slots++] = marks[i];
         }
     }
     int expected = 0;
@@ -314,20 +314,52 @@ int qzen_qwen21_text_encode_vision(const qzen_tokenizer *tokenizer,
         snprintf(error, error_size,
                  "visual prompt produced %d image pad slots, expected %d",
                  slots, expected);
-        free(trimmed); free(trimmed_marks);
+        free(full_marks);
         qzen_tokenizer_ids_free(encoded); free(marks);
         return 0;
     }
-    qzen_tokenizer_ids_free(encoded);
     free(marks);
-    *ids = trimmed;
-    *count = kept;
-    *pad_pos = trimmed_marks;
+    *ids = encoded;
+    *count = total;
+    *pad_pos = full_marks;
+    if (drop_out) *drop_out = QZEN_QWEN21_TEXT_DROP;
     return 1;
 overflow:
     free(text);
     snprintf(error, error_size, "visual prompt template overflowed");
     return 0;
+}
+
+int qzen_qwen21_text_encode_vision(const qzen_tokenizer *tokenizer,
+                                   const char *prompt, const int *pad_counts,
+                                   int image_count, uint32_t **ids, size_t *count,
+                                   int32_t **pad_pos, char *error,
+                                   size_t error_size) {
+    uint32_t *encoded = NULL;
+    int32_t *full_marks = NULL;
+    size_t total = 0, drop = 0;
+    if (!qzen_qwen21_text_encode_vision_full(tokenizer, prompt, pad_counts,
+                                             image_count, &encoded, &total,
+                                             &full_marks, &drop, error,
+                                             error_size))
+        return 0;
+    size_t kept = total - drop;
+    uint32_t *trimmed = malloc(kept * sizeof(*trimmed));
+    if (!trimmed) {
+        snprintf(error, error_size, "out of memory for visual prompt tokens");
+        qzen_tokenizer_ids_free(encoded);
+        free(full_marks);
+        return 0;
+    }
+    memcpy(trimmed, encoded + drop, kept * sizeof(*trimmed));
+    int expected = 0;
+    for (int i = 0; i < image_count; i++) expected += pad_counts[i];
+    for (int i = 0; i < expected; i++) full_marks[i] -= (int32_t)drop;
+    qzen_tokenizer_ids_free(encoded);
+    *ids = trimmed;
+    *count = kept;
+    *pad_pos = full_marks;
+    return 1;
 }
 
 /* ------------------------------------------------------------------ forward */
@@ -820,10 +852,20 @@ typedef struct {
     qzen_gpu_tensor *k_norm;            /* BF16 [128] */
 } q21_text_gpu_weights;
 
+typedef struct {
+    int8_t *w[7];
+    float *s[7];
+    uint16_t *norms[4];
+    int cached;
+} q21_text_ram_layer;
+
 typedef struct q21_text_gpu {
     qzen_gpu *gpu;
     int tokens;                   /* scratch was sized for this many tokens */
+    int rope_is_3d;               /* 1 when rope_cos/sin currently holds 3D mRoPE */
     q21_text_gpu_weights weights; /* one layer at a time, overwritten in place */
+    q21_text_ram_layer ram_layers[QZEN_QWEN21_TEXT_LAYERS]; /* optional RAM cache */
+    int ram_cache_enabled;
     qzen_gpu_tensor *carrier;       /* F32 [tokens][4096], the residual */
     qzen_gpu_tensor *x;             /* BF16 [tokens][4096]: carrier for the norm */
     qzen_gpu_tensor *normed;        /* BF16 [tokens][4096] */
@@ -1024,6 +1066,7 @@ static int q21_text_gpu_scratch_alloc(q21_text_gpu *ctx, int tokens, char *error
     }
     ctx->row_map = uploaded;
     ctx->tokens = tokens;
+    ctx->rope_is_3d = 0;
     ok = 1;
 done:
     free(cosine);
@@ -1096,6 +1139,19 @@ static int q21_text_gpu_upload_norm(qzen_st_header *header, qzen_gpu_tensor *ten
     return ok;
 }
 
+static int q21_text_ram_cache_allowed(void) {
+    const char *v = getenv("QZEN_TEXT_RAM_CACHE");
+    if (v && (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "no"))) return 0;
+    return 1;
+}
+
+static void q21_text_ram_layer_free(q21_text_ram_layer *rl) {
+    if (!rl) return;
+    for (int i = 0; i < 7; i++) { free(rl->w[i]); free(rl->s[i]); rl->w[i] = NULL; rl->s[i] = NULL; }
+    for (int i = 0; i < 4; i++) { free(rl->norms[i]); rl->norms[i] = NULL; }
+    rl->cached = 0;
+}
+
 static int q21_text_gpu_layer_load(q21_text_gpu *ctx, qzen_st_header *header, int layer,
                                    char *error, size_t error_size) {
     q21_text_gpu_weights *w = &ctx->weights;
@@ -1119,18 +1175,6 @@ static int q21_text_gpu_layer_load(q21_text_gpu *ctx, qzen_st_header *header, in
     projections[4].weight = w->gate; projections[4].scales = w->gate_scale;
     projections[5].weight = w->up;   projections[5].scales = w->up_scale;
     projections[6].weight = w->down; projections[6].scales = w->down_scale;
-    char name[192];
-    for (size_t index = 0; index < sizeof(projections) / sizeof(projections[0]);
-         index++) {
-        snprintf(name, sizeof(name), "language_model.layers.%d.%s", layer,
-                 projections[index].suffix);
-        if (!q21_text_gpu_upload_int8(header, ctx->gpu, name, projections[index].rows,
-                                      projections[index].columns,
-                                      projections[index].weight,
-                                      projections[index].scales, error, error_size)) {
-            return 0;
-        }
-    }
     struct {
         qzen_gpu_tensor *tensor;
         const char *suffix;
@@ -1141,14 +1185,126 @@ static int q21_text_gpu_layer_load(q21_text_gpu *ctx, qzen_st_header *header, in
         {w->q_norm, "self_attn.q_norm.weight", Q21_HEAD_DIM},
         {w->k_norm, "self_attn.k_norm.weight", Q21_HEAD_DIM},
     };
-    for (size_t index = 0; index < sizeof(norms) / sizeof(norms[0]); index++) {
+
+    q21_text_ram_layer *rl = (layer >= 0 && layer < QZEN_QWEN21_TEXT_LAYERS)
+                                 ? &ctx->ram_layers[layer]
+                                 : NULL;
+    if (rl && rl->cached) {
+        for (size_t i = 0; i < 7; i++) {
+            size_t elements = (size_t)projections[i].rows * projections[i].columns;
+            if (!qzen_gpu_upload_i8_pinned(ctx->gpu, projections[i].weight,
+                                           rl->w[i], elements) ||
+                !qzen_gpu_tensor_write_f32(projections[i].scales, rl->s[i],
+                                           (size_t)projections[i].rows)) {
+                snprintf(error, error_size, "cached text layer %d upload failed", layer);
+                return 0;
+            }
+        }
+        for (size_t i = 0; i < 4; i++) {
+            if (!qzen_gpu_tensor_write_bf16(norms[i].tensor, rl->norms[i],
+                                            (size_t)norms[i].width)) {
+                snprintf(error, error_size, "cached text norm %d upload failed", layer);
+                return 0;
+            }
+        }
+        return 1;
+    }
+
+    int want_cache = rl && ctx->ram_cache_enabled;
+    int cache_ok = want_cache;
+    char name[192];
+    for (size_t index = 0; index < 7; index++) {
+        snprintf(name, sizeof(name), "language_model.layers.%d.%s", layer,
+                 projections[index].suffix);
+        if (cache_ok) {
+            const uint64_t shape[2] = {(uint64_t)projections[index].rows,
+                                       (uint64_t)projections[index].columns};
+            const qzen_st_tensor *tensor = qzen_st_find(header, name);
+            if (!q21_expect(tensor, name, 2, shape, error, error_size)) {
+                q21_text_ram_layer_free(rl);
+                return 0;
+            }
+            if (tensor->dtype != QZEN_DTYPE_I8) {
+                snprintf(error, error_size, "%s: expected an I8 ConvRot tensor, got %s",
+                         name, qzen_dtype_name(tensor->dtype));
+                q21_text_ram_layer_free(rl);
+                return 0;
+            }
+            char scale_name[256];
+            q21_scale_name(name, scale_name, sizeof(scale_name));
+            const uint64_t scale_shape[2] = {(uint64_t)projections[index].rows, 1};
+            const qzen_st_tensor *scale = qzen_st_find(header, scale_name);
+            if (!q21_expect(scale, scale_name, 2, scale_shape, error, error_size)) {
+                q21_text_ram_layer_free(rl);
+                return 0;
+            }
+            size_t elements = (size_t)projections[index].rows * projections[index].columns;
+            int8_t *payload = malloc(elements);
+            float *scale_values = malloc((size_t)projections[index].rows * sizeof(float));
+            if (payload && scale_values) {
+                if (!qzen_st_read_data(header, tensor, payload, elements, error, error_size) ||
+                    !qzen_gpu_upload_i8_pinned(ctx->gpu, projections[index].weight, payload, elements) ||
+                    !qzen_st_read_data(header, scale, scale_values,
+                                       (size_t)projections[index].rows * sizeof(float),
+                                       error, error_size) ||
+                    !qzen_gpu_tensor_write_f32(projections[index].scales, scale_values,
+                                               (size_t)projections[index].rows)) {
+                    free(payload);
+                    free(scale_values);
+                    q21_text_ram_layer_free(rl);
+                    snprintf(error, error_size, "%s: INT8 upload failed", name);
+                    return 0;
+                }
+                rl->w[index] = payload;
+                rl->s[index] = scale_values;
+                continue;
+            }
+            free(payload);
+            free(scale_values);
+            q21_text_ram_layer_free(rl);
+            cache_ok = 0;
+            ctx->ram_cache_enabled = 0;
+        }
+        if (!q21_text_gpu_upload_int8(header, ctx->gpu, name, projections[index].rows,
+                                      projections[index].columns,
+                                      projections[index].weight,
+                                      projections[index].scales, error, error_size)) {
+            return 0;
+        }
+    }
+    for (size_t index = 0; index < 4; index++) {
         snprintf(name, sizeof(name), "language_model.layers.%d.%s", layer,
                  norms[index].suffix);
+        if (cache_ok) {
+            const uint64_t shape[1] = {(uint64_t)norms[index].width};
+            float *values = q21_read_f32(header, name, 1, shape, error, error_size);
+            if (!values) { q21_text_ram_layer_free(rl); return 0; }
+            uint16_t *halves = malloc((size_t)norms[index].width * sizeof(uint16_t));
+            if (halves) {
+                for (int k = 0; k < norms[index].width; k++)
+                    halves[k] = q21_text_bf16(values[k]);
+                free(values);
+                if (!qzen_gpu_tensor_write_bf16(norms[index].tensor, halves,
+                                                (size_t)norms[index].width)) {
+                    free(halves);
+                    q21_text_ram_layer_free(rl);
+                    snprintf(error, error_size, "%s: device upload failed", name);
+                    return 0;
+                }
+                rl->norms[index] = halves;
+                continue;
+            }
+            free(values);
+            q21_text_ram_layer_free(rl);
+            cache_ok = 0;
+            ctx->ram_cache_enabled = 0;
+        }
         if (!q21_text_gpu_upload_norm(header, norms[index].tensor, name,
                                       norms[index].width, error, error_size)) {
             return 0;
         }
     }
+    if (cache_ok && rl) rl->cached = 1;
     return 1;
 }
 
@@ -1254,11 +1410,14 @@ static struct q21_text_gpu *q21_text_gpu_open(char *error, size_t error_size) {
         q21_text_gpu_free(ctx);
         return NULL;
     }
+    ctx->ram_cache_enabled = q21_text_ram_cache_allowed();
     return ctx;
 }
 
 static void q21_text_gpu_free(struct q21_text_gpu *ctx) {
     if (!ctx) return;
+    for (int i = 0; i < QZEN_QWEN21_TEXT_LAYERS; i++)
+        q21_text_ram_layer_free(&ctx->ram_layers[i]);
     q21_text_gpu_scratch_free(ctx);
     q21_text_gpu_weights_free(&ctx->weights);
     if (ctx->gpu) qzen_gpu_free(ctx->gpu);
@@ -1301,6 +1460,33 @@ static int q21_text_gpu_forward(qzen_qwen21_text *model, const uint32_t *ids, si
                      qzen_gpu_error(ctx->gpu));
             return 0;
         }
+        ctx->rope_is_3d = 1;
+    } else if (ctx->rope_is_3d) {
+        /* A prior vision prompt of the same token length overwrote rope_cos/sin
+         * with 3D mRoPE; restore standard 1D RoPE before running text-only. */
+        size_t rope_n = (size_t)tokens * Q21_TEXT_GROUPS;
+        float *cos1d = malloc(rope_n * sizeof(float));
+        float *sin1d = malloc(rope_n * sizeof(float));
+        uint16_t *staged = malloc(rope_n * sizeof(uint16_t));
+        if (!cos1d || !sin1d || !staged) {
+            free(cos1d); free(sin1d); free(staged);
+            snprintf(error, error_size, "out of memory for 1D RoPE restore");
+            return 0;
+        }
+        q21_text_rope_tables(tokens, cos1d, sin1d);
+        for (size_t i = 0; i < rope_n; i++) staged[i] = q21_text_bf16(cos1d[i]);
+        int uploaded = qzen_gpu_tensor_write_bf16(ctx->rope_cos, staged, rope_n);
+        if (uploaded) {
+            for (size_t i = 0; i < rope_n; i++) staged[i] = q21_text_bf16(sin1d[i]);
+            uploaded = qzen_gpu_tensor_write_bf16(ctx->rope_sin, staged, rope_n);
+        }
+        free(cos1d); free(sin1d); free(staged);
+        if (!uploaded) {
+            snprintf(error, error_size, "1D RoPE restore failed: %s",
+                     qzen_gpu_error(ctx->gpu));
+            return 0;
+        }
+        ctx->rope_is_3d = 0;
     }
     float *embedding = malloc(dim * sizeof(float));
     if (!embedding) {

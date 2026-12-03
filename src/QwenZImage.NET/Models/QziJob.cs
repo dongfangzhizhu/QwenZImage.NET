@@ -27,6 +27,43 @@ public sealed class QziJob
         State = QziJobState.Queued;
     }
 
+    private QziJob(QziJob source)
+    {
+        Id = source.Id;
+        Request = source.Request;
+        State = source.State;
+        Error = source.Error;
+        ErrorStatus = source.ErrorStatus;
+        OutputLength = source.OutputLength;
+        LastProgress = source.LastProgress;
+        Elapsed = source.Elapsed;
+        CreatedAt = source.CreatedAt;
+        StartedAt = source.StartedAt;
+        FinishedAt = source.FinishedAt;
+        RetryOf = source.RetryOf;
+        Client = source.Client;
+    }
+
+    internal object SyncRoot { get; } = new();
+
+    private bool _terminalCounted;
+
+    internal bool TryMarkTerminalCounted()
+    {
+        if (_terminalCounted) return false;
+        _terminalCounted = true;
+        return true;
+    }
+
+    /// <summary>Returns an immutable point-in-time snapshot of this job.</summary>
+    internal QziJob Snapshot()
+    {
+        lock (SyncRoot)
+        {
+            return new QziJob(this);
+        }
+    }
+
     /// <summary>Monotonic job id.</summary>
     public long Id { get; }
 

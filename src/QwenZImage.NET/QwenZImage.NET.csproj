@@ -10,12 +10,12 @@
 
     <!-- NuGet identity -->
     <PackageId>QwenZImage.NET</PackageId>
-    <Version>0.3.1</Version>
+    <Version>0.4.0</Version>
     <Authors>dongfangzhizhu</Authors>
     <Company>QwenZImage.NET contributors</Company>
     <Product>QwenZImage.NET</Product>
     <Title>QwenZImage.NET - .NET 10 wrapper for Qwen-Image 2.1 and Z-Image</Title>
-    <Description>High-performance .NET 10 P/Invoke wrapper over the stable qzi C ABI for Qwen-Image 2.1 (turbo/base, LoRA) and Z-Image (bf16/Nunchaku) text-to-image generation. Directly loads the in-process QwenZImageNative library; a CUDA build links the vendored real C/CUDA engine, while the default reference build emits deterministic noise for GPU-free testing. Model packs are configured in QwenZImage.config.json. Ships managed assembly plus win-x64 and linux-x64 native runtimes. No Go, no sidecar server, no HTTP hop.</Description>
+    <Description>High-performance .NET 10 P/Invoke wrapper over the stable qzi C ABI v1 for Qwen-Image 2.1 (turbo/base, LoRA, img2img editing, Red Canvas outpainting, LanPaint, RGBA, multi-reference identity conditioning) and Z-Image (bf16/Nunchaku int4, ControlNet Union 2.x, mask inpainting, per-component overrides), with dynamic low-VRAM memory profiles. Directly loads the in-process QwenZImageNative library with zero third-party runtime dependencies; CUDA builds link the vendored real C/CUDA engine, while the bundled reference runtimes (win-x64 and linux-x64) emit deterministic output for GPU-free testing.</Description>
     <Copyright>Copyright (c) 2026 QwenZImage.NET contributors</Copyright>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>

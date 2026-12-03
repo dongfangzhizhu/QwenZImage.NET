@@ -44,6 +44,16 @@ internal sealed class PoseEstimator : IDisposable
     private static readonly int[] MmPoseIndex = [17, 6, 8, 10, 7, 9, 12, 14, 16, 13, 15, 2, 1, 4, 3];
     private static readonly int[] OpenPoseIndex = [1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 17];
 
+    // OpenPose / WanGP 21-point hand edges (0 = wrist, 1..4 thumb, ..., 17..20 pinky).
+    private static readonly int[,] HandEdges =
+    {
+        { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 },
+        { 0, 5 }, { 5, 6 }, { 6, 7 }, { 7, 8 },
+        { 0, 9 }, { 9, 10 }, { 10, 11 }, { 11, 12 },
+        { 0, 13 }, { 13, 14 }, { 14, 15 }, { 15, 16 },
+        { 0, 17 }, { 17, 18 }, { 18, 19 }, { 19, 20 }
+    };
+
     private readonly InferenceSession _detector;
     private readonly InferenceSession _pose;
     private readonly string _detectorInputName;
@@ -72,8 +82,12 @@ internal sealed class PoseEstimator : IDisposable
     {
         byte[] canvas = new byte[checked(width * height * 3)];
         var skeletons = new List<(float X, float Y, float Score)[]>();
+        var hands = new List<(float X, float Y, float Score)[]>();
+        var faces = new List<(float X, float Y, float Score)[]>();
         List<float[]> boxes = Detect(interleavedRgb, width, height);
-        if (boxes.Count == 0) boxes.Add([0f, 0f, width, height]);
+        // Match WanGP: when no person is detected, return an all-black pose canvas
+        // instead of hallucinating a skeleton over the whole frame.
+        if (boxes.Count == 0) return canvas;
 
         // Build the batched top-down affine crops ([N,3,H,W]).
         int cropPixels = _poseWidth * _poseHeight;
@@ -142,9 +156,32 @@ internal sealed class PoseEstimator : IDisposable
 
             skeletons.Add(openPose);
             DrawLimbs(canvas, width, height, openPose);
+
+            // DWPose whole-body 133-point layout: 23..90 = 68 face landmarks,
+            // 91..111 = 21 left-hand landmarks, 112..132 = 21 right-hand landmarks.
+            if (keypoints >= 133)
+            {
+                var face = new (float X, float Y, float Score)[68];
+                for (int k = 0; k < 68; k++)
+                    face[k] = DecodeKeypoint(xData, yData, b, keypoints, widthBins, heightBins,
+                                             23 + k, cx, cy, sw, sh);
+                faces.Add(face);
+
+                var leftHand = new (float X, float Y, float Score)[21];
+                var rightHand = new (float X, float Y, float Score)[21];
+                for (int k = 0; k < 21; k++)
+                {
+                    leftHand[k] = DecodeKeypoint(xData, yData, b, keypoints, widthBins, heightBins,
+                                                 91 + k, cx, cy, sw, sh);
+                    rightHand[k] = DecodeKeypoint(xData, yData, b, keypoints, widthBins, heightBins,
+                                                  112 + k, cx, cy, sw, sh);
+                }
+                hands.Add(leftHand);
+                hands.Add(rightHand);
+            }
         }
 
-        // WanGP dims the limb canvas by 0.6 before drawing brighter joints.
+        // WanGP dims the limb canvas by 0.6 before drawing brighter joints, hands and face.
         for (int i = 0; i < canvas.Length; i++) canvas[i] = (byte)(canvas[i] * 0.6f);
         float thickness = Math.Max(2f, Math.Min(width, height) / 256f * 4f);
         foreach (var points in skeletons)
@@ -154,7 +191,88 @@ internal sealed class PoseEstimator : IDisposable
                 RasterOps.FillDisc(canvas, width, height, points[i].X, points[i].Y,
                                    thickness, Colours[i, 0], Colours[i, 1], Colours[i, 2]);
             }
+        DrawHands(canvas, width, height, hands);
+        DrawFaces(canvas, width, height, faces);
         return canvas;
+    }
+
+    private (float X, float Y, float Score) DecodeKeypoint(
+        float[] xData, float[] yData, int batchIndex, int keypoints,
+        int widthBins, int heightBins, int k,
+        float cx, float cy, float sw, float sh)
+    {
+        int xBase = batchIndex * keypoints * widthBins + k * widthBins;
+        int yBase = batchIndex * keypoints * heightBins + k * heightBins;
+        ArgMax(xData.AsSpan(xBase, widthBins), out int xLoc, out float xMax);
+        ArgMax(yData.AsSpan(yBase, heightBins), out int yLoc, out float yMax);
+        float score = MathF.Min(xMax, yMax);
+        float px = xLoc / SimccSplitRatio;
+        float py = yLoc / SimccSplitRatio;
+        return (px / _poseWidth * sw + cx - sw * 0.5f,
+                py / _poseHeight * sh + cy - sh * 0.5f,
+                score);
+    }
+
+    private static void DrawHands(byte[] canvas, int width, int height,
+                                  List<(float X, float Y, float Score)[]> hands)
+    {
+        float lineRadius = Math.Max(1f, Math.Min(width, height) / 512f * 2f);
+        float dotRadius = Math.Max(1.5f, Math.Min(width, height) / 512f * 3f);
+        int edgeCount = HandEdges.GetLength(0);
+        foreach (var hand in hands)
+        {
+            for (int e = 0; e < edgeCount; e++)
+            {
+                int a = HandEdges[e, 0], b = HandEdges[e, 1];
+                if (hand[a].Score <= 0.3f || hand[b].Score <= 0.3f) continue;
+                (byte r, byte g, byte bl) = HsvToRgb(e / (float)edgeCount, 1f, 1f);
+                RasterOps.DrawLine(canvas, width, height, hand[a].X, hand[a].Y,
+                                   hand[b].X, hand[b].Y, lineRadius, r, g, bl);
+            }
+            for (int k = 0; k < hand.Length; k++)
+            {
+                if (hand[k].Score <= 0.3f) continue;
+                RasterOps.FillDisc(canvas, width, height, hand[k].X, hand[k].Y,
+                                   dotRadius, 0, 0, 255);
+            }
+        }
+    }
+
+    private static void DrawFaces(byte[] canvas, int width, int height,
+                                  List<(float X, float Y, float Score)[]> faces)
+    {
+        float dotRadius = Math.Max(1.5f, Math.Min(width, height) / 512f * 2.5f);
+        foreach (var face in faces)
+        {
+            for (int k = 0; k < face.Length; k++)
+            {
+                if (face[k].Score <= 0.3f) continue;
+                RasterOps.FillDisc(canvas, width, height, face[k].X, face[k].Y,
+                                   dotRadius, 255, 255, 255);
+            }
+        }
+    }
+
+    private static (byte R, byte G, byte B) HsvToRgb(float h, float s, float v)
+    {
+        float h6 = (h - MathF.Floor(h)) * 6f;
+        int sector = (int)MathF.Floor(h6) % 6;
+        float f = h6 - MathF.Floor(h6);
+        float p = v * (1f - s);
+        float q = v * (1f - f * s);
+        float t = v * (1f - (1f - f) * s);
+        (float r, float g, float b) = sector switch
+        {
+            0 => (v, t, p),
+            1 => (q, v, p),
+            2 => (p, v, t),
+            3 => (p, q, v),
+            4 => (t, p, v),
+            _ => (v, p, q)
+        };
+        return ((byte)Math.Clamp((int)(r * 255f), 0, 255),
+                (byte)Math.Clamp((int)(g * 255f), 0, 255),
+                (byte)Math.Clamp((int)(b * 255f), 0, 255));
     }
 
     private static void DrawLimbs(byte[] canvas, int width, int height,
@@ -186,7 +304,8 @@ internal sealed class PoseEstimator : IDisposable
                 float sx = cx + (x - _poseWidth * 0.5f) * (sw / _poseWidth);
                 for (int c = 0; c < 3; c++)
                 {
-                    float value = Sample(rgb, width, height, sx, sy, c);
+                    // WanGP / OpenCV onnxpose.py feeds BGR order (B=0, G=1, R=2).
+                    float value = Sample(rgb, width, height, sx, sy, 2 - c);
                     destination[offset + c * plane + y * _poseWidth + x] =
                         (value - Mean[c]) / Std[c];
                 }
@@ -237,7 +356,8 @@ internal sealed class PoseEstimator : IDisposable
         for (int y = 0; y < newHeight; y++)
         for (int x = 0; x < newWidth; x++)
         for (int c = 0; c < 3; c++)
-            input[c * plane + y * DetectorSize + x] = resized[(y * newWidth + x) * 3 + c];
+            // WanGP / OpenCV onnxdet.py feeds BGR order (B=0, G=1, R=2).
+            input[c * plane + y * DetectorSize + x] = resized[(y * newWidth + x) * 3 + (2 - c)];
 
         using var results = _detector.Run([
             NamedOnnxValue.CreateFromTensor(_detectorInputName,

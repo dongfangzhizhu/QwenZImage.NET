@@ -113,6 +113,18 @@ public sealed record QziConfig
     /// <summary>Z-Image Turbo Fun ControlNet Union weights directory.</summary>
     public string? ZImageControlDirectory { get; init; }
 
+    /// <summary>Per-component Z-Image DiT override (file or directory).</summary>
+    public string? ZImageDitDirectory { get; init; }
+
+    /// <summary>Per-component Z-Image VAE override (file or directory).</summary>
+    public string? ZImageVaeDirectory { get; init; }
+
+    /// <summary>Per-component Z-Image text encoder override (file or directory).</summary>
+    public string? ZImageTextDirectory { get; init; }
+
+    /// <summary>Per-component Z-Image tokenizer.json override.</summary>
+    public string? ZImageTokenizerPath { get; init; }
+
     /// <summary>Directory holding Qwen-Image 2.1 LoRA adapters (bare file names).</summary>
     public string? Qwen21LoraDirectory { get; init; }
 
@@ -184,6 +196,10 @@ public sealed record QziConfig
             ZImageDirectory = Expand(Str(values, "zimage_dir", path)),
             ZImageNunchakuDirectory = Expand(Str(values, "zimage_nunchaku_dir", path)),
             ZImageControlDirectory = Expand(Str(values, "zimage_control_dir", path)),
+            ZImageDitDirectory = Expand(Str(values, "zimage_dit_dir", path)),
+            ZImageVaeDirectory = Expand(Str(values, "zimage_vae_dir", path)),
+            ZImageTextDirectory = Expand(Str(values, "zimage_text_dir", path)),
+            ZImageTokenizerPath = Expand(Str(values, "zimage_tokenizer_path", path)),
             Qwen21LoraDirectory = Expand(Str(values, "qwen21_lora_dir", path)),
             TextCacheDirectory = Expand(Str(values, "text_cache_dir", path)),
             NativeLibraryPath = Expand(Str(values, "native_library", path)),
@@ -236,6 +252,10 @@ public sealed record QziConfig
         Qwen21LoraDirectory = Qwen21LoraDirectory,
         ZImageNunchakuDirectory = ZImageNunchakuDirectory,
         ZImageControlDirectory = ZImageControlDirectory,
+        ZImageDitDirectory = ZImageDitDirectory,
+        ZImageVaeDirectory = ZImageVaeDirectory,
+        ZImageTextDirectory = ZImageTextDirectory,
+        ZImageTokenizerPath = ZImageTokenizerPath,
         DeviceId = DeviceId,
         ThreadCount = ThreadCount,
         MemoryProfile = MemoryProfile,
@@ -258,6 +278,10 @@ public sealed record QziConfig
             "zimage_dir" => this with { ZImageDirectory = expanded },
             "zimage_nunchaku_dir" => this with { ZImageNunchakuDirectory = expanded },
             "zimage_control_dir" => this with { ZImageControlDirectory = expanded },
+            "zimage_dit_dir" => this with { ZImageDitDirectory = expanded },
+            "zimage_vae_dir" => this with { ZImageVaeDirectory = expanded },
+            "zimage_text_dir" => this with { ZImageTextDirectory = expanded },
+            "zimage_tokenizer_path" => this with { ZImageTokenizerPath = expanded },
             "qwen21_lora_dir" => this with { Qwen21LoraDirectory = expanded },
             "text_cache_dir" => this with { TextCacheDirectory = expanded },
             "native_library" => this with { NativeLibraryPath = expanded },
@@ -328,6 +352,10 @@ public sealed record QziConfig
         result = Env(result, ZImageDirectoryVariable, c => c with { ZImageDirectory = Expand(Environment.GetEnvironmentVariable(ZImageDirectoryVariable)) });
         result = Env(result, NunchakuDirectoryVariable, c => c with { ZImageNunchakuDirectory = Expand(Environment.GetEnvironmentVariable(NunchakuDirectoryVariable)) });
         result = Env(result, ZImageControlDirectoryVariable, c => c with { ZImageControlDirectory = Expand(Environment.GetEnvironmentVariable(ZImageControlDirectoryVariable)) });
+        result = Env(result, ZImageDitDirectoryVariable, c => c with { ZImageDitDirectory = Expand(Environment.GetEnvironmentVariable(ZImageDitDirectoryVariable)) });
+        result = Env(result, ZImageVaeDirectoryVariable, c => c with { ZImageVaeDirectory = Expand(Environment.GetEnvironmentVariable(ZImageVaeDirectoryVariable)) });
+        result = Env(result, ZImageTextDirectoryVariable, c => c with { ZImageTextDirectory = Expand(Environment.GetEnvironmentVariable(ZImageTextDirectoryVariable)) });
+        result = Env(result, ZImageTokenizerPathVariable, c => c with { ZImageTokenizerPath = Expand(Environment.GetEnvironmentVariable(ZImageTokenizerPathVariable)) });
         result = Env(result, LoraDirectoryVariable, c => c with { Qwen21LoraDirectory = Expand(Environment.GetEnvironmentVariable(LoraDirectoryVariable)) });
         result = Env(result, ModelCacheVariable, c => c with { TextCacheDirectory = Expand(Environment.GetEnvironmentVariable(ModelCacheVariable)) });
         result = Env(result, NativeLibraryVariable, c => c with { NativeLibraryPath = Expand(Environment.GetEnvironmentVariable(NativeLibraryVariable)) });

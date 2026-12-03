@@ -77,4 +77,40 @@ public class WebUiMemoryProfileTests
         Assert.False(Enum.TryParse<QziMemoryProfile>("turbo", true, out QziMemoryProfile parsed));
         Assert.False(Enum.IsDefined((QziMemoryProfile)99));
     }
+
+    [Fact]
+    public void WebUiConfig_Preserves_MemoryProfile_And_ZImage_Component_Overrides()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), $"qzi-webui-mem-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        string? prevProfile = Environment.GetEnvironmentVariable(QziConfig.MemoryProfileVariable);
+        string? prevDit = Environment.GetEnvironmentVariable(QziConfig.ZImageDitDirectoryVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(QziConfig.MemoryProfileVariable, null);
+            Environment.SetEnvironmentVariable(QziConfig.ZImageDitDirectoryVariable, null);
+            string path = Path.Combine(dir, QziConfig.FileName);
+            File.WriteAllText(path, """
+                {
+                  "memory_profile": "balanced",
+                  "zimage_dit_dir": "/custom/dit",
+                  "zimage_vae_dir": "/custom/vae",
+                  "zimage_text_dir": "/custom/text",
+                  "zimage_tokenizer_path": "/custom/tokenizer.json"
+                }
+                """);
+            WebUiConfig cfg = WebUiConfig.FromEnvironment(dir, ["--config", path]);
+            Assert.Equal("balanced", cfg.ClientOptions.MemoryProfile);
+            Assert.Equal("/custom/dit", cfg.ClientOptions.ZImageDitDirectory);
+            Assert.Equal("/custom/vae", cfg.ClientOptions.ZImageVaeDirectory);
+            Assert.Equal("/custom/text", cfg.ClientOptions.ZImageTextDirectory);
+            Assert.Equal("/custom/tokenizer.json", cfg.ClientOptions.ZImageTokenizerPath);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(QziConfig.MemoryProfileVariable, prevProfile);
+            Environment.SetEnvironmentVariable(QziConfig.ZImageDitDirectoryVariable, prevDit);
+            Directory.Delete(dir, recursive: true);
+        }
+    }
 }

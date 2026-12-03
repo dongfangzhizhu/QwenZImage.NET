@@ -763,6 +763,94 @@ static void dequant_q8_0(const unsigned char *block, unsigned char *out,
         DEQUANT_EMIT(d * (float)codes[index]);
 }
 
+#define DEQUANT_EMIT_AT(pos, value)                                            \
+    do {                                                                       \
+        if (to_f32) destination[(pos)] = (value);                              \
+        else bf16_destination[(pos)] = float_to_bf16(value);                   \
+    } while (0)
+
+static void dequant_q2_k(const unsigned char *block, unsigned char *out,
+                         int to_f32) {
+    float *destination = (float *)out;
+    uint16_t *bf16_destination = (uint16_t *)out;
+    const unsigned char *scales = block;        /* 16 bytes */
+    const unsigned char *qs = block + 16;       /* 64 bytes */
+    float d = half_to_float((uint16_t)read_u16(block + 80));
+    float dmin = half_to_float((uint16_t)read_u16(block + 82));
+    int out_pos = 0;
+    int is = 0;
+    for (int n = 0; n < 256; n += 128) {
+        const unsigned char *q = qs + (n / 4);
+        int shift = 0;
+        for (int j = 0; j < 4; j++) {
+            unsigned char sc = scales[is++];
+            float dl = d * (float)(sc & 0x0fu);
+            float ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; l++) {
+                float val = dl * (float)((q[l] >> shift) & 3u) - ml;
+                DEQUANT_EMIT_AT(out_pos++, val);
+            }
+            sc = scales[is++];
+            dl = d * (float)(sc & 0x0fu);
+            ml = dmin * (float)(sc >> 4);
+            for (int l = 0; l < 16; l++) {
+                float val = dl * (float)((q[l + 16] >> shift) & 3u) - ml;
+                DEQUANT_EMIT_AT(out_pos++, val);
+            }
+            shift += 2;
+        }
+    }
+}
+
+static void dequant_q3_k(const unsigned char *block, unsigned char *out,
+                         int to_f32) {
+    float *destination = (float *)out;
+    uint16_t *bf16_destination = (uint16_t *)out;
+    const unsigned char *hmask = block;         /* 32 bytes */
+    const unsigned char *qs = block + 32;       /* 64 bytes */
+    const unsigned char *raw_scales = block + 96; /* 12 bytes */
+    float d_all = half_to_float((uint16_t)read_u16(block + 108));
+    uint32_t aux[4];
+    aux[0] = read_u32(raw_scales);
+    aux[1] = read_u32(raw_scales + 4);
+    aux[2] = read_u32(raw_scales + 8);
+    uint32_t tmp = aux[2];
+    const uint32_t kmask1 = 0x03030303u;
+    const uint32_t kmask2 = 0x0f0f0f0fu;
+    aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+    aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+    aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+    aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+    int8_t scales[16];
+    for (int i = 0; i < 4; i++) {
+        scales[i * 4 + 0] = (int8_t)((aux[i] >> 0) & 0xffu);
+        scales[i * 4 + 1] = (int8_t)((aux[i] >> 8) & 0xffu);
+        scales[i * 4 + 2] = (int8_t)((aux[i] >> 16) & 0xffu);
+        scales[i * 4 + 3] = (int8_t)((aux[i] >> 24) & 0xffu);
+    }
+    int out_pos = 0;
+    int is = 0;
+    unsigned char m = 1;
+    for (int n = 0; n < 256; n += 128) {
+        const unsigned char *q = qs + (n / 4);
+        int shift = 0;
+        for (int j = 0; j < 4; j++) {
+            float dl = d_all * (float)((int)scales[is++] - 32);
+            for (int l = 0; l < 16; l++) {
+                int qv = (int)((q[l] >> shift) & 3u) - ((hmask[l] & m) ? 0 : 4);
+                DEQUANT_EMIT_AT(out_pos++, dl * (float)qv);
+            }
+            dl = d_all * (float)((int)scales[is++] - 32);
+            for (int l = 0; l < 16; l++) {
+                int qv = (int)((q[l + 16] >> shift) & 3u) - ((hmask[l + 16] & m) ? 0 : 4);
+                DEQUANT_EMIT_AT(out_pos++, dl * (float)qv);
+            }
+            shift += 2;
+            m <<= 1;
+        }
+    }
+}
+
 static void dequant_q4_0(const unsigned char *block, unsigned char *out,
                          int to_f32) {
     float *destination = (float *)out;
@@ -770,10 +858,8 @@ static void dequant_q4_0(const unsigned char *block, unsigned char *out,
     float d = half_to_float((uint16_t)read_u16(block));
     const unsigned char *codes = block + 2;
     for (int index = 0; index < 16; index++) {
-        DEQUANT_EMIT(d * (float)((codes[index] & 0x0f) - 8));
-    }
-    for (int index = 0; index < 16; index++) {
-        DEQUANT_EMIT(d * (float)((codes[index] >> 4) - 8));
+        DEQUANT_EMIT_AT(index, d * (float)((codes[index] & 0x0f) - 8));
+        DEQUANT_EMIT_AT(index + 16, d * (float)((codes[index] >> 4) - 8));
     }
 }
 
@@ -784,10 +870,10 @@ static void dequant_q4_1(const unsigned char *block, unsigned char *out,
     float d = half_to_float((uint16_t)read_u16(block));
     float m = half_to_float((uint16_t)read_u16(block + 2));
     const unsigned char *codes = block + 4;
-    for (int index = 0; index < 16; index++)
-        DEQUANT_EMIT(d * (float)(codes[index] & 0x0f) + m);
-    for (int index = 0; index < 16; index++)
-        DEQUANT_EMIT(d * (float)(codes[index] >> 4) + m);
+    for (int index = 0; index < 16; index++) {
+        DEQUANT_EMIT_AT(index, d * (float)(codes[index] & 0x0f) + m);
+        DEQUANT_EMIT_AT(index + 16, d * (float)(codes[index] >> 4) + m);
+    }
 }
 
 static void dequant_q5_0(const unsigned char *block, unsigned char *out,
@@ -798,12 +884,10 @@ static void dequant_q5_0(const unsigned char *block, unsigned char *out,
     uint32_t high = read_u32(block + 2);
     const unsigned char *codes = block + 6;
     for (int index = 0; index < 16; index++) {
-        int value = (codes[index] & 0x0f) + (((high >> index) & 1u) ? 16 : 0) - 16;
-        DEQUANT_EMIT(d * (float)value);
-    }
-    for (int index = 0; index < 16; index++) {
-        int value = (codes[index] >> 4) + (((high >> (index + 16)) & 1u) ? 16 : 0) - 16;
-        DEQUANT_EMIT(d * (float)value);
+        int lo = (codes[index] & 0x0f) + (((high >> index) & 1u) ? 16 : 0) - 16;
+        int hi = (codes[index] >> 4) + (((high >> (index + 16)) & 1u) ? 16 : 0) - 16;
+        DEQUANT_EMIT_AT(index, d * (float)lo);
+        DEQUANT_EMIT_AT(index + 16, d * (float)hi);
     }
 }
 
@@ -816,12 +900,10 @@ static void dequant_q5_1(const unsigned char *block, unsigned char *out,
     uint32_t high = read_u32(block + 4);
     const unsigned char *codes = block + 8;
     for (int index = 0; index < 16; index++) {
-        int value = (codes[index] & 0x0f) + (((high >> index) & 1u) ? 16 : 0);
-        DEQUANT_EMIT(d * (float)value + m);
-    }
-    for (int index = 0; index < 16; index++) {
-        int value = (codes[index] >> 4) + (((high >> (index + 16)) & 1u) ? 16 : 0);
-        DEQUANT_EMIT(d * (float)value + m);
+        int lo = (codes[index] & 0x0f) + (((high >> index) & 1u) ? 16 : 0);
+        int hi = (codes[index] >> 4) + (((high >> (index + 16)) & 1u) ? 16 : 0);
+        DEQUANT_EMIT_AT(index, d * (float)lo + m);
+        DEQUANT_EMIT_AT(index + 16, d * (float)hi + m);
     }
 }
 
@@ -858,6 +940,8 @@ static void dequant_f32(const unsigned char *block, unsigned char *out,
 static void dequant_block(unsigned type, const unsigned char *block,
                           unsigned char *out, int to_f32) {
     switch (type) {
+        case QZI_GGUF_Q2_K: dequant_q2_k(block, out, to_f32); break;
+        case QZI_GGUF_Q3_K: dequant_q3_k(block, out, to_f32); break;
         case QZI_GGUF_Q4_K: dequant_q4_k(block, out, to_f32); break;
         case QZI_GGUF_Q5_K: dequant_q5_k(block, out, to_f32); break;
         case QZI_GGUF_Q6_K: dequant_q6_k(block, out, to_f32); break;

@@ -39,9 +39,11 @@ static int read_bf16(const qzen_weight_store *store, const char *name,
         return 0;
     }
     uint64_t elements = dim0 * dim1;
-    int is_fp8 = tensor->dtype == QZEN_DTYPE_F8_E4M3 ||
-                 tensor->dtype == QZEN_DTYPE_F8_E5M2;
-    int dtype_ok = tensor->dtype == QZEN_DTYPE_BF16 || is_fp8;
+    int needs_convert = tensor->dtype == QZEN_DTYPE_F8_E4M3 ||
+                        tensor->dtype == QZEN_DTYPE_F8_E5M2 ||
+                        tensor->dtype == QZEN_DTYPE_F32 ||
+                        tensor->dtype == QZEN_DTYPE_F16;
+    int dtype_ok = tensor->dtype == QZEN_DTYPE_BF16 || needs_convert;
     int shape_ok = dtype_ok;
     if (shape_ok && tensor->ndim == 1) {
         shape_ok = dim1 == 1 && tensor->shape[0] == dim0;
@@ -59,9 +61,9 @@ static int read_bf16(const qzen_weight_store *store, const char *name,
                   (unsigned long long)dim0, (unsigned long long)dim1);
         return 0;
     }
-    /* FP8 is decoded (scaled, BF16-rounded) via the shared helper. The plain
-     * BF16 path stays byte-for-byte identical. */
-    if (is_fp8) {
+    /* FP8 / F32 / F16 (including GGUF norms/biases) are converted to BF16 via
+     * the shared helper. The plain BF16 path stays byte-for-byte identical. */
+    if (needs_convert) {
         uint16_t *decoded = NULL;
         uint64_t count = 0;
         if (!qzen_weight_read_bf16_auto(store, name, &decoded, &count,
@@ -186,6 +188,17 @@ int qzen_zimage_linear_load_quanto(const qzen_weight_store *store, const char *n
                                  uint32_t out, uint32_t in, int has_bias,
                                  qzen_zimage_linear *linear,
                                  char *error, size_t error_size) {
+    /* Fall back cleanly to plain BF16 / FP8 / GGUF auto-loading when the store
+     * does not carry a quanto ._data/._scale pair for `name` (enables per-
+     * component BF16/FP8/GGUF text encoder and ControlNet overrides). */
+    {
+        char probe_err[64];
+        if (!qzen_quanto_find(store, name, out, in, NULL, NULL, NULL, NULL,
+                              probe_err, sizeof(probe_err))) {
+            return qzen_zimage_linear_load(store, name, out, in, has_bias,
+                                           linear, error, error_size);
+        }
+    }
     linear->out = out;
     linear->in = in;
     zimg_linear_reset(linear);
@@ -1450,8 +1463,8 @@ int qzen_zimage_gpu_set_modulation(qzen_zimage_gpu *zgu, const float *mod_raw,
         staged[3 * dim + c] = zimg_f32_to_bf16(tanhf(mod_raw[3 * dim + c]));
         staged[4 * dim + c] = 0;
     }
-    int ok = qzen_gpu_tensor_write_bf16(
-        zgu->modulation, staged, (size_t)QZEN_ZIMAGE_MOD_SLOTS * dim);
+    int ok = qzen_gpu_tensor_write_bf16_stream(
+        zgu->gpu, zgu->modulation, staged, (size_t)QZEN_ZIMAGE_MOD_SLOTS * dim);
     free(staged);
     if (!ok) {
         zimg_fail(error, error_size, "cannot upload Z-Image modulation: %s",
@@ -2030,7 +2043,7 @@ int qzen_zimage_final_layer_forward_gpu(const qzen_zimage_final_layer *layer,
         return 0;
     }
     for (uint32_t c = 0; c < dim; c++) scale_bf16[c] = zimg_f32_to_bf16(scale[c]);
-    int ok = qzen_gpu_tensor_write_bf16(zgu->final_scale, scale_bf16, dim);
+    int ok = qzen_gpu_tensor_write_bf16_stream(zgu->gpu, zgu->final_scale, scale_bf16, dim);
     free(scale_bf16);
     free(scale);
     if (!ok) {

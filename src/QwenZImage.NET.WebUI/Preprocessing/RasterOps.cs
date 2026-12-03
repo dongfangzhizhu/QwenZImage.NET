@@ -200,9 +200,15 @@ internal static class RasterOps
                     int p8 = Bit(map[i - 1]), p9 = Bit(map[i - width - 1]);
                     int neighbours = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
                     if (neighbours < 2 || neighbours > 6) continue;
-                    int transitions = 0;
-                    int[] seq = [p2, p3, p4, p5, p6, p7, p8, p9, p2];
-                    for (int k = 0; k < 8; k++) if (seq[k] == 0 && seq[k + 1] == 1) transitions++;
+                    int transitions =
+                        (p2 == 0 && p3 == 1 ? 1 : 0) +
+                        (p3 == 0 && p4 == 1 ? 1 : 0) +
+                        (p4 == 0 && p5 == 1 ? 1 : 0) +
+                        (p5 == 0 && p6 == 1 ? 1 : 0) +
+                        (p6 == 0 && p7 == 1 ? 1 : 0) +
+                        (p7 == 0 && p8 == 1 ? 1 : 0) +
+                        (p8 == 0 && p9 == 1 ? 1 : 0) +
+                        (p9 == 0 && p2 == 1 ? 1 : 0);
                     if (transitions != 1) continue;
                     if (step == 0)
                     {

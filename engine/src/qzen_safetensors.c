@@ -110,6 +110,12 @@ static char *qzen_json_string(qzen_json_cursor *cursor) {
     if (cursor->at >= cursor->end) goto malformed;
     cursor->at++;
     result[length] = '\0';
+    {
+        /* Shrink from remaining-header capacity to actual string length so
+         * headers with thousands of tensors do not blow up O(T * H) heap. */
+        char *shrunk = realloc(result, length + 1);
+        if (shrunk) result = shrunk;
+    }
     return result;
 
 malformed:

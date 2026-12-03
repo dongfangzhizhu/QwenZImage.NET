@@ -67,7 +67,8 @@ app.Use(async (context, next) =>
     {
         app.Logger.LogError(ex, "Unhandled WebUI request error");
         context.Response.Clear();
-        await Results.Json(new ErrorResponse("internal error", ex.Message), WebUiJson.Options,
+        await Results.Json(new ErrorResponse("internal error", "An unexpected server error occurred; see server logs for details."),
+                           WebUiJson.Options,
                            statusCode: StatusCodes.Status500InternalServerError)
                      .ExecuteAsync(context);
     }
@@ -477,7 +478,6 @@ IResult UnloadEngine(WebUiRuntime rt)
     }
 }
 
-app.MapGet("/api/unload", (WebUiRuntime rt) => UnloadEngine(rt));
 app.MapPost("/api/unload", (WebUiRuntime rt) => UnloadEngine(rt));
 
 // Low-VRAM / memory profile control plane. Cheap and synchronous: no model

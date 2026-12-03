@@ -4,12 +4,13 @@
 
 - NuGet：<https://www.nuget.org/packages/QwenZImage.NET>
 - 仓库：<https://github.com/dongfangzhizhu/QwenZImage.NET>
-- 当前版本：**0.3.1**
+- 当前版本：**0.4.0**
 
 ## 目录
 
 - [安装与前置条件](#安装与前置条件)
 - [快速上手](#快速上手)
+- [0.4.0 升级与优化](#040-升级与优化)
 - [0.3.0 新增能力](#030-新增能力)
 - [能力](#能力)
 - [配置](#配置)
@@ -62,6 +63,20 @@ Console.WriteLine(client.GetHealth().IsReferenceBackend
 | `new QziClient()` | 读取默认配置文件 |
 | `new QziClient(QziClientOptions.FromConfig(path))` | 指定配置文件 |
 | `new QziClient(new QziClientOptions { ... })` | 完全用代码指定，优先级最高 |
+
+## 0.4.0 升级与优化
+
+0.4.0 围绕**与 Python（Wan2GP / Diffusers）的功能与数值一致性**、**CUDA 推理性能**及**托管层并发/安全性**进行全面升级（完整设计与对照清单见 [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md)）：
+
+| 类别 | 主要改动 |
+| --- | --- |
+| **CUDA Kernel 与显存池** | 修复 `qzen_prefix_limited_bf16_kernel` 在线 softmax NaN 缺陷；将 `prefix_limited` / `prefix_causal` / `head_rms_norm` / `rope_text` / `gqa_causal` / `text_qk_rope` 升级为 warp/block 并行；开启 CUDA `-O3`；修复 `cublasLt` 32 MiB 显存泄漏；WDDM 自适应默认内存池释放阈值（并支持 `QZEN_GPU_POOL_RELEASE_MIB`） |
+| **Qwen-Image 2.1 对齐与提速** | 文本编码默认启用前向后裁切 `drop_idx = 14`（`QZEN_Q21_POST_DROP`）并支持 36 层内存常驻缓存（`QZEN_TEXT_RAM_CACHE`）；修复多图身份参考 `visual_canvas` 内存覆盖、多图 `cu_seqlens` 分段注意力、GPU 3D→1D RoPE 残留、Base CFG+IdentityRef 崩溃、CFG 范数重缩放（`QZEN_Q21_CFG_NORM`）、Red Canvas 外扩步数/噪声对齐、LoRA 任意 rank 与 `img_mlp.*` 合并，以及 VAE 融合 `rms_norm_silu` |
+| **Z-Image 与量化加载器** | 修复 `hidden_states[-2]` 文本层偏移（默认 35 层）、编码器下采样不对称填充 `(0,1,0,1)`、FP8 E4M3 完整范围与 128×128 块缩放、GGUF Q4_0/Q4_1/Q5_0/Q5_1 偏移覆盖并补齐 Q2_K/Q3_K；Z-Image 调制参数改为 stream-ordered 异步上传（消除 264 次/图同步阻塞）、缓存 VAE、切换 `bf16 ↔ nunchaku` 复用文本编码器、OpenMP 并行化 Nunchaku pack |
+| **Native ABI / .NET SDK / 队列** | 保持 **C ABI v1 100% 二进制兼容**；打通中步协作取消（Qwen21 & Z-Image）；启动时强制按 live VRAM 解析默认 `memory_profile`；4 个 Z-Image 逐组件覆盖接入完整 `QziConfig` → `QziClientOptions` → `NativeConfigScope` 链路；`QziGenerationQueue` 改为加锁不可变快照 + 有界频道 + 事件驱动 `WaitForIdleAsync`；`QziRasterImage` 接入 `ArrayPool` 并支持调色板（`PLTE`/`tRNS`）与 16-bit PNG；`qzi_png` 改为零拷贝流式 CRC32 与线程安全静态表 |
+| **WebUI 安全与预处理对齐** | 修复 `identity_refs` 任意本地 PNG 路径读取漏洞（默认仅允许 base64/data URL，可通过 `QZI_WEBUI_ALLOW_LOCAL_PATHS=1` 显式开启）；移除状态修改型 `GET /api/unload`（仅保留 `POST /api/unload`）；脱敏 500 响应；修复 `WebUiConfig` 丢失 `memory_profile`；下载器支持 HTTP `416` 自动清空残片重下；DWPose 修复 RGB→BGR、无人返回黑图并补齐手部/面部关键点 |
+
+全部改动已通过 **Windows 参考构建 (`qzi_abi_smoke`) + Windows CUDA `sm_89` 构建 (`qzi_abi_smoke`) + Linux GCC 构建 (`ctest 3/3`) + 255 个托管单元测试（136 core + 119 WebUI）**。
 
 ## 0.3.0 新增能力
 
@@ -185,7 +200,7 @@ ASP.NET Core Minimal API，Windows / Linux 同一套代码，提供 health、pre
 
 ## NuGet 包内容
 
-以 `QwenZImage.NET.0.3.1.nupkg` 为例：
+以 `QwenZImage.NET.0.4.0.nupkg` 为例：
 
 ```text
 ├─ lib/net10.0/QwenZImage.NET.dll
@@ -223,10 +238,11 @@ dotnet pack  src/QwenZImage.NET/QwenZImage.NET.csproj -c Release -o artifacts/pa
 | [docs/NATIVE_ABI.md](docs/NATIVE_ABI.md) | C ABI v1、结构体布局与能力位 |
 | [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md) | 真实引擎接入与自定义 backend |
 | [docs/WEBUI.md](docs/WEBUI.md) | WebUI 端点、预处理与模型下载 |
+| [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md) | 0.4.0 全面审核、一致性修复与性能优化方案 |
 
 ## 发布
 
-发布走 **NuGet Trusted Publishing**：`.github/workflows/release.yml` 在 `v*` tag 上触发（或手动 dispatch），用 GitHub OIDC token 换短期 API key，仓库不保存长期 `NUGET_API_KEY`。版本以 `v<version>` tag 为准（tag 会覆盖 csproj 里的 `<Version>` 作为打包版本）。已发布版本：`0.1.0`、`0.2.0`、`0.2.1`、`0.3.0`、`0.3.1`。
+发布走 **NuGet Trusted Publishing**：`.github/workflows/release.yml` 在 `v*` tag 上触发（或手动 dispatch），用 GitHub OIDC token 换短期 API key，仓库不保存长期 `NUGET_API_KEY`。版本以 `v<version>` tag 为准（tag 会覆盖 csproj 里的 `<Version>` 作为打包版本）。已发布版本：`0.1.0`、`0.2.0`、`0.2.1`、`0.3.0`、`0.3.1`、`0.4.0`。
 
 从源码发版：
 
@@ -236,7 +252,7 @@ dotnet build QwenZImage.NET.sln -c Release
 dotnet test  QwenZImage.NET.sln -c Release --no-build
 
 # 2. 提升 csproj <Version>，提交后打 tag 推送，CI 自动打包发布
-git tag v0.3.1 && git push origin v0.3.1
+git tag v0.4.0 && git push origin v0.4.0
 ```
 
 ### 发布包真机验证

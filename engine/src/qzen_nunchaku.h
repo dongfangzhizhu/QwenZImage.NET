@@ -107,6 +107,10 @@ int qzen_nunchaku_load_packed_rows(const qzen_weight_store *store, const char *b
 
 void qzen_nunchaku_packed_free(qzen_nunchaku_packed *packed);
 
+/* Drop internal fused-tensor caches after closing a weight store (prevents
+ * permanent 45-157 MB retention and store-pointer ABA across reloads). */
+void qzen_nunchaku_cache_drop(void);
+
 /* The BF16 matrix the packed form describes, computed the same way the
  * dequantiser computes it.  Exists so the reorder can be gated bit-exactly
  * against qzen_nunchaku_load_bf16, and as the CPU fallback. */

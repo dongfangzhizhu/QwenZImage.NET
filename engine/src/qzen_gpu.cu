@@ -21,6 +21,9 @@ extern "C" {
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 struct qzen_gpu_tensor {
     qzen_gpu *owner;
@@ -462,13 +465,32 @@ qzen_gpu *qzen_gpu_create(const char *shader_source_path, char *error,
         cudaMemPool_t pool = NULL;
         if (cudaDeviceGetDefaultMemPool(&pool, gpu->device) == cudaSuccess &&
             pool) {
-            /* Default 24 GiB keeps freed blocks pooled for the loader's repeated
-             * shapes. A low-VRAM profile publishes QZEN_GPU_POOL_RELEASE_MIB
-             * (in MiB) so blocks are returned to the driver instead of being
-             * hoarded, which is what lets a small card survive a tier or VAE
-             * switch. Invalid / 0 values fall back to the historical default. */
+            /* Default to a WDDM-aware fraction of device VRAM (~70% on Windows,
+             * ~80% on Linux, capped at 24 GiB) so freed blocks stay pooled
+             * without crossing the WDDM paging cliff. An explicit
+             * QZEN_GPU_POOL_RELEASE_MIB (read via live OS env on Windows)
+             * overrides the default. */
             uint64_t threshold = (uint64_t)24 << 30;
-            const char *release = getenv("QZEN_GPU_POOL_RELEASE_MIB");
+            size_t mem_free = 0, mem_total = 0;
+            if (cudaMemGetInfo(&mem_free, &mem_total) == cudaSuccess &&
+                mem_total > 0) {
+#ifdef _WIN32
+                uint64_t cap = (uint64_t)((double)mem_total * 0.70);
+#else
+                uint64_t cap = (uint64_t)((double)mem_total * 0.80);
+#endif
+                if (cap < threshold) threshold = cap;
+            }
+            char env_buf[64];
+            const char *release = NULL;
+#ifdef _WIN32
+            DWORD got = GetEnvironmentVariableA("QZEN_GPU_POOL_RELEASE_MIB",
+                                                env_buf, (DWORD)sizeof(env_buf));
+            if (got > 0 && got < sizeof(env_buf)) release = env_buf;
+#else
+            (void)env_buf;
+            release = getenv("QZEN_GPU_POOL_RELEASE_MIB");
+#endif
             if (release && *release) {
                 char *end = NULL;
                 unsigned long long mib = strtoull(release, &end, 10);
@@ -552,6 +574,16 @@ void qzen_gpu_free(qzen_gpu *gpu) {
     if (gpu->rel_scratch) cudaFree(gpu->rel_scratch);
     gpu->rel_scratch = NULL;
     if (gpu->int8_accum) cudaFree(gpu->int8_accum);
+    if (gpu->lt_workspace) {
+        cudaFree(gpu->lt_workspace);
+        gpu->lt_workspace = NULL;
+        gpu->lt_workspace_bytes = 0;
+    }
+    if (gpu->lt) {
+        cublasLtDestroy(gpu->lt);
+        gpu->lt = NULL;
+    }
+    gpu->lt_ready = 0;
     for (int i = 0; i < QZEN_STAGE_SLOTS; i++) {
         if (gpu->stage_event_recorded[i] && gpu->stage_copied[i])
             cudaEventSynchronize(gpu->stage_copied[i]);
@@ -569,6 +601,15 @@ void qzen_gpu_free(qzen_gpu *gpu) {
     if (gpu->cublas) cublasDestroy(gpu->cublas);
     if (gpu->stream) cudaStreamDestroy(gpu->stream);
     free(gpu);
+}
+
+void qzen_gpu_set_pool_release_threshold(qzen_gpu *gpu, uint64_t bytes) {
+    int device = gpu ? gpu->device : 0;
+    cudaMemPool_t pool = NULL;
+    if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool) {
+        cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &bytes);
+        cudaMemPoolTrimTo(pool, (size_t)bytes);
+    }
 }
 
 int qzen_gpu_is_m5(const qzen_gpu *gpu) {
@@ -5052,15 +5093,18 @@ __global__ static void qzen_head_rms_norm_bf16_kernel(
     uint16_t *tensor, const uint16_t *weight, qzen_head_norm_args args) {
     uint32_t row = (uint32_t)blockIdx.x;
     uint32_t head = (uint32_t)blockIdx.y;
+    uint32_t lane = (uint32_t)threadIdx.x;
     if (row >= args.sequence || head >= args.heads) return;
     size_t base = ((size_t)row * args.heads + head) * args.head_dim;
     float sum = 0.0f;
-    for (uint32_t d = 0; d < args.head_dim; d++) {
+    for (uint32_t d = lane; d < args.head_dim; d += 32u) {
         float value = qzen_bf16_bits_to_f32(tensor[base + d]);
         sum = fmaf(value, value, sum);
     }
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
     float inverse = rsqrtf(sum / (float)args.head_dim + args.epsilon);
-    for (uint32_t d = 0; d < args.head_dim; d++) {
+    for (uint32_t d = lane; d < args.head_dim; d += 32u) {
         float value = qzen_bf16_bits_to_f32(tensor[base + d]);
         tensor[base + d] = qzen_f32_to_bf16_bits(
             value * inverse * qzen_bf16_bits_to_f32(weight[d]));
@@ -5077,7 +5121,7 @@ int qzen_gpu_head_rms_norm_bf16(qzen_gpu *gpu, qzen_gpu_tensor *tensor,
         return qzen_gpu_fail(gpu, "invalid head RMSNorm request");
     qzen_head_norm_args args = {sequence, heads, head_dim, epsilon};
     dim3 blocks(sequence, heads, 1);
-    qzen_head_rms_norm_bf16_kernel<<<blocks, 1, 0, gpu->stream>>>(
+    qzen_head_rms_norm_bf16_kernel<<<blocks, 32, 0, gpu->stream>>>(
         (uint16_t *)tensor->device, (const uint16_t *)weight->device, args);
     gpu->stats.direct_dispatches++;
     return qzen_cuda_check(gpu, cudaGetLastError(), "qzen_head_rms_norm_bf16");
@@ -5095,11 +5139,12 @@ __global__ static void qzen_rope_text_bf16_kernel(
     const float *rope_sin, qzen_text_rope_args args) {
     uint32_t row = (uint32_t)blockIdx.x;
     uint32_t head = (uint32_t)blockIdx.y;
+    uint32_t lane = (uint32_t)threadIdx.x;
     if (row >= args.sequence) return;
     uint32_t half_dim = args.head_dim / 2u;
     if (head < args.query_heads) {
         size_t base = ((size_t)row * args.query_heads + head) * args.head_dim;
-        for (uint32_t d = 0; d < half_dim; d++) {
+        for (uint32_t d = lane; d < half_dim; d += 32u) {
             float first = qzen_bf16_bits_to_f32(query[base + d]);
             float second = qzen_bf16_bits_to_f32(query[base + half_dim + d]);
             float c = rope_cos[row * half_dim + d];
@@ -5111,7 +5156,7 @@ __global__ static void qzen_rope_text_bf16_kernel(
     }
     if (head < args.kv_heads) {
         size_t base = ((size_t)row * args.kv_heads + head) * args.head_dim;
-        for (uint32_t d = 0; d < half_dim; d++) {
+        for (uint32_t d = lane; d < half_dim; d += 32u) {
             float first = qzen_bf16_bits_to_f32(key[base + d]);
             float second = qzen_bf16_bits_to_f32(key[base + half_dim + d]);
             float c = rope_cos[row * half_dim + d];
@@ -5143,7 +5188,7 @@ int qzen_gpu_rope_text_bf16(qzen_gpu *gpu, qzen_gpu_tensor *query,
     qzen_text_rope_args args = {sequence, query_heads, kv_heads, head_dim};
     uint32_t head_blocks = query_heads > kv_heads ? query_heads : kv_heads;
     dim3 blocks(sequence, head_blocks, 1);
-    qzen_rope_text_bf16_kernel<<<blocks, 1, 0, gpu->stream>>>(
+    qzen_rope_text_bf16_kernel<<<blocks, 32, 0, gpu->stream>>>(
         (uint16_t *)query->device, (uint16_t *)key->device,
         (const float *)rope_cos_f32->device,
         (const float *)rope_sin_f32->device, args);
@@ -5165,50 +5210,67 @@ __global__ static void qzen_text_qk_rope_bf16_kernel(
     const uint16_t *rope_cos, const uint16_t *rope_sin,
     uint16_t *query_output, uint16_t *key_output,
     qzen_text_qk_rope_args args) {
-    uint32_t dimension = (uint32_t)blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float s_val[256];
+    __shared__ float s_sq[256];
+    uint32_t dimension = (uint32_t)threadIdx.x;
     uint32_t head = (uint32_t)blockIdx.y;
     uint32_t row = (uint32_t)blockIdx.z;
-    if (dimension >= args.head_dim || head >= args.query_heads ||
-        row >= args.sequence)
-        return;
+    if (head >= args.query_heads || row >= args.sequence) return;
     uint32_t half_dim = args.head_dim / 2u;
+    int active = dimension < args.head_dim;
     uint32_t pair =
         dimension < half_dim ? dimension + half_dim : dimension - half_dim;
-    float c = qzen_bf16_bits_to_f32(
-        rope_cos[row * half_dim + (dimension % half_dim)]);
-    float s = qzen_bf16_bits_to_f32(
-        rope_sin[row * half_dim + (dimension % half_dim)]);
+    float c = active ? qzen_bf16_bits_to_f32(
+                           rope_cos[row * half_dim + (dimension % half_dim)])
+                     : 0.0f;
+    float s = active ? qzen_bf16_bits_to_f32(
+                           rope_sin[row * half_dim + (dimension % half_dim)])
+                     : 0.0f;
 
     size_t q_base = ((size_t)row * args.query_heads + head) * args.head_dim;
-    float q_sum = 0.0f;
-    for (uint32_t d = 0; d < args.head_dim; d++) {
-        float value = qzen_bf16_bits_to_f32(query_input[q_base + d]);
-        q_sum = fmaf(value, value, q_sum);
+    float qv = active ? qzen_bf16_bits_to_f32(query_input[q_base + dimension])
+                      : 0.0f;
+    s_val[dimension] = qv;
+    s_sq[dimension] = qv * qv;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1u; stride > 0u; stride >>= 1u) {
+        if (dimension < stride) s_sq[dimension] += s_sq[dimension + stride];
+        __syncthreads();
     }
-    float q_inverse = rsqrtf(q_sum / (float)args.head_dim + args.epsilon);
-    float q0 = qzen_bf16_bits_to_f32(query_input[q_base + dimension]) *
-               q_inverse * qzen_bf16_bits_to_f32(q_weight[dimension]);
-    float q1 = qzen_bf16_bits_to_f32(query_input[q_base + pair]) * q_inverse *
-               qzen_bf16_bits_to_f32(q_weight[pair]);
-    float q_rotated =
-        dimension < half_dim ? q0 * c - q1 * s : q0 * c + q1 * s;
-    query_output[q_base + dimension] = qzen_f32_to_bf16_bits(q_rotated);
+    if (active) {
+        float q_inverse = rsqrtf(s_sq[0] / (float)args.head_dim + args.epsilon);
+        float q0 = s_val[dimension] * q_inverse *
+                   qzen_bf16_bits_to_f32(q_weight[dimension]);
+        float q1 = s_val[pair] * q_inverse *
+                   qzen_bf16_bits_to_f32(q_weight[pair]);
+        float q_rotated =
+            dimension < half_dim ? q0 * c - q1 * s : q0 * c + q1 * s;
+        query_output[q_base + dimension] = qzen_f32_to_bf16_bits(q_rotated);
+    }
 
     if (head < args.kv_heads) {
+        __syncthreads();
         size_t k_base = ((size_t)row * args.kv_heads + head) * args.head_dim;
-        float k_sum = 0.0f;
-        for (uint32_t d = 0; d < args.head_dim; d++) {
-            float value = qzen_bf16_bits_to_f32(key_input[k_base + d]);
-            k_sum = fmaf(value, value, k_sum);
+        float kv = active ? qzen_bf16_bits_to_f32(key_input[k_base + dimension])
+                          : 0.0f;
+        s_val[dimension] = kv;
+        s_sq[dimension] = kv * kv;
+        __syncthreads();
+        for (uint32_t stride = blockDim.x >> 1u; stride > 0u; stride >>= 1u) {
+            if (dimension < stride) s_sq[dimension] += s_sq[dimension + stride];
+            __syncthreads();
         }
-        float k_inverse = rsqrtf(k_sum / (float)args.head_dim + args.epsilon);
-        float k0 = qzen_bf16_bits_to_f32(key_input[k_base + dimension]) *
-                   k_inverse * qzen_bf16_bits_to_f32(k_weight[dimension]);
-        float k1 = qzen_bf16_bits_to_f32(key_input[k_base + pair]) * k_inverse *
-                   qzen_bf16_bits_to_f32(k_weight[pair]);
-        float k_rotated =
-            dimension < half_dim ? k0 * c - k1 * s : k0 * c + k1 * s;
-        key_output[k_base + dimension] = qzen_f32_to_bf16_bits(k_rotated);
+        if (active) {
+            float k_inverse =
+                rsqrtf(s_sq[0] / (float)args.head_dim + args.epsilon);
+            float k0 = s_val[dimension] * k_inverse *
+                       qzen_bf16_bits_to_f32(k_weight[dimension]);
+            float k1 = s_val[pair] * k_inverse *
+                       qzen_bf16_bits_to_f32(k_weight[pair]);
+            float k_rotated =
+                dimension < half_dim ? k0 * c - k1 * s : k0 * c + k1 * s;
+            key_output[k_base + dimension] = qzen_f32_to_bf16_bits(k_rotated);
+        }
     }
 }
 
@@ -5240,11 +5302,14 @@ int qzen_gpu_text_qk_rope_bf16(qzen_gpu *gpu, qzen_gpu_tensor *query_output,
         key_input->elements < key_count || q_norm->elements < head_dim ||
         k_norm->elements < head_dim || rope_cos->elements < rope_count ||
         rope_sin->elements < rope_count || !sequence || !query_heads ||
-        !kv_heads || !head_dim || head_dim % 2u || query_heads % kv_heads)
+        !kv_heads || !head_dim || head_dim > 256u || head_dim % 2u ||
+        query_heads % kv_heads)
         return qzen_gpu_fail(gpu, "invalid text QK/RoPE request");
     qzen_text_qk_rope_args args = {sequence, query_heads, kv_heads, head_dim,
                                  epsilon};
-    dim3 threads(head_dim, 1, 1);
+    uint32_t pow2_threads = 32u;
+    while (pow2_threads < head_dim && pow2_threads < 256u) pow2_threads <<= 1u;
+    dim3 threads(pow2_threads, 1, 1);
     dim3 blocks(1, query_heads, sequence);
     qzen_text_qk_rope_bf16_kernel<<<blocks, threads, 0, gpu->stream>>>(
         (const uint16_t *)query_input->device,
@@ -5269,53 +5334,70 @@ __global__ static void qzen_gqa_causal_bf16_kernel(
     const uint16_t *query, const uint16_t *key, const uint16_t *value,
     uint16_t *output, qzen_gqa_args args) {
     extern __shared__ float scores[];
+    __shared__ float sq[128];
+    __shared__ float s_reduce[128];
     uint32_t query_row = (uint32_t)blockIdx.x;
     uint32_t query_head = (uint32_t)blockIdx.y;
-    uint32_t dim = (uint32_t)threadIdx.x;
-    if (query_row >= args.sequence || query_head >= args.query_heads ||
-        dim >= args.head_dim)
-        return;
+    uint32_t tid = (uint32_t)threadIdx.x;
+    if (query_row >= args.sequence || query_head >= args.query_heads) return;
     uint32_t kv_head = query_head / (args.query_heads / args.kv_heads);
     uint32_t key_count = query_row + 1u;
     size_t q_base = ((size_t)query_row * args.query_heads + query_head) *
                     args.head_dim;
-    if (dim == 0) {
-        float scaled_query[128];
-        for (uint32_t d = 0; d < args.head_dim; d++) {
-            float q = qzen_bf16_bits_to_f32(query[q_base + d]) * args.scale;
-            scaled_query[d] = qzen_bf16_bits_to_f32(qzen_f32_to_bf16_bits(q));
-        }
-        float max_score = -INFINITY;
-        for (uint32_t key_row = 0; key_row < key_count; key_row++) {
-            size_t k_base =
-                ((size_t)key_row * args.kv_heads + kv_head) * args.head_dim;
-            float dot = 0.0f;
-            for (uint32_t d = 0; d < args.head_dim; d++) {
-                dot = fmaf(scaled_query[d],
-                           qzen_bf16_bits_to_f32(key[k_base + d]), dot);
-            }
-            scores[key_row] = dot;
-            if (dot > max_score) max_score = dot;
-        }
-        float sum = 0.0f;
-        for (uint32_t key_row = 0; key_row < key_count; key_row++) {
-            scores[key_row] = expf(scores[key_row] - max_score);
-            sum += scores[key_row];
-        }
-        float inverse = 1.0f / sum;
-        for (uint32_t key_row = 0; key_row < key_count; key_row++)
-            scores[key_row] *= inverse;
+    if (tid < args.head_dim) {
+        float q = qzen_bf16_bits_to_f32(query[q_base + tid]) * args.scale;
+        sq[tid] = qzen_bf16_bits_to_f32(qzen_f32_to_bf16_bits(q));
     }
     __syncthreads();
-    float accumulated = 0.0f;
-    for (uint32_t key_row = 0; key_row < key_count; key_row++) {
-        size_t v_base =
+
+    float local_max = -INFINITY;
+    for (uint32_t key_row = tid; key_row < key_count; key_row += blockDim.x) {
+        size_t k_base =
             ((size_t)key_row * args.kv_heads + kv_head) * args.head_dim;
-        accumulated = fmaf(scores[key_row],
-                           qzen_bf16_bits_to_f32(value[v_base + dim]),
-                           accumulated);
+        float dot = 0.0f;
+        for (uint32_t d = 0; d < args.head_dim; d++) {
+            dot = fmaf(sq[d], qzen_bf16_bits_to_f32(key[k_base + d]), dot);
+        }
+        scores[key_row] = dot;
+        if (dot > local_max) local_max = dot;
     }
-    output[q_base + dim] = qzen_f32_to_bf16_bits(accumulated);
+    s_reduce[tid] = local_max;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && s_reduce[tid + stride] > s_reduce[tid])
+            s_reduce[tid] = s_reduce[tid + stride];
+        __syncthreads();
+    }
+    float max_score = s_reduce[0];
+
+    float local_sum = 0.0f;
+    for (uint32_t key_row = tid; key_row < key_count; key_row += blockDim.x) {
+        float w = expf(scores[key_row] - max_score);
+        scores[key_row] = w;
+        local_sum += w;
+    }
+    s_reduce[tid] = local_sum;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_reduce[tid] += s_reduce[tid + stride];
+        __syncthreads();
+    }
+    float inverse = 1.0f / s_reduce[0];
+    for (uint32_t key_row = tid; key_row < key_count; key_row += blockDim.x)
+        scores[key_row] *= inverse;
+    __syncthreads();
+
+    if (tid < args.head_dim) {
+        float accumulated = 0.0f;
+        for (uint32_t key_row = 0; key_row < key_count; key_row++) {
+            size_t v_base =
+                ((size_t)key_row * args.kv_heads + kv_head) * args.head_dim;
+            accumulated = fmaf(scores[key_row],
+                               qzen_bf16_bits_to_f32(value[v_base + tid]),
+                               accumulated);
+        }
+        output[q_base + tid] = qzen_f32_to_bf16_bits(accumulated);
+    }
 }
 
 int qzen_gpu_gqa_causal_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
@@ -5335,7 +5417,9 @@ int qzen_gpu_gqa_causal_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
         query_heads % kv_heads)
         return qzen_gpu_fail(gpu, "invalid GQA causal request");
     qzen_gqa_args args = {sequence, query_heads, kv_heads, head_dim, scale};
-    dim3 threads(head_dim, 1, 1);
+    uint32_t pow2_threads = 32u;
+    while (pow2_threads < head_dim && pow2_threads < 128u) pow2_threads <<= 1u;
+    dim3 threads(pow2_threads, 1, 1);
     dim3 blocks(sequence, query_heads, 1);
     size_t shared_bytes = (size_t)sequence * sizeof(float);
     qzen_gqa_causal_bf16_kernel<<<blocks, threads, shared_bytes, gpu->stream>>>(
@@ -8510,6 +8594,7 @@ __global__ static void qzen_group_norm_finalize_f32_kernel(
     double squares = partials[(size_t)group * 2 + 1];
     double mean = sum / (double)count_per_group;
     double variance = squares / (double)count_per_group - mean * mean;
+    if (variance < 0.0) variance = 0.0;
     stats[(size_t)group * 2] = (float)mean;
     stats[(size_t)group * 2 + 1] = 1.0f / sqrtf((float)variance + epsilon);
 }
@@ -12798,48 +12883,64 @@ int qzen_gpu_qwen_rope_bf16(qzen_gpu *gpu, qzen_gpu_tensor *query, qzen_gpu_tens
     return qzen_cuda_check(gpu, cudaGetLastError(), "qzen_qwen_rope_bf16");
 }
 
-/* Joint-attention causal prefix. qzen_gpu_sdpa_flash_bf16 runs the whole
- * sequence non-causally, which is correct for the image tokens but lets the
- * text prefix see itself in both directions. The prefix is tiny (tens of
- * tokens), so this kernel recomputes exactly those rows: query row r <
- * prefix_rows attends causally over keys 0..r. q/k/v keep the token-major
- * [sequence][heads * head_dim] layout of the flash kernel's input; the output
- * rows below prefix_rows are overwritten, the rest untouched. */
+/* Warp-parallel online-softmax attention for prefix rows with causal or
+ * per-row key limits. One 32-thread warp owns one (row, head), keeping at most
+ * 4 elements of Q and accumulator per lane in registers (zero shared memory,
+ * zero register spill, 32x warp efficiency, arbitrarily long prefixes). */
 __global__ static void qzen_prefix_causal_bf16_kernel(
     const uint16_t *query, const uint16_t *key, const uint16_t *value,
     uint16_t *output, uint32_t prefix_rows, uint32_t heads, uint32_t head_dim,
     float scale) {
     uint32_t row = (uint32_t)blockIdx.x;
     uint32_t head = (uint32_t)blockIdx.y;
+    uint32_t lane = (uint32_t)threadIdx.x;
     if (row >= prefix_rows || head >= heads) return;
-    extern __shared__ float shared[]; /* [prefix_rows] score scratch */
+    uint32_t keys = row + 1u;
     size_t qbase = ((size_t)row * heads + head) * head_dim;
-    float best = -INFINITY;
-    for (uint32_t j = 0; j <= row; j++) {
-        size_t kbase = ((size_t)j * heads + head) * head_dim;
-        float sum = 0.0f;
-        for (uint32_t d = 0; d < head_dim; d++) {
-            sum += qzen_bf16_bits_to_f32(query[qbase + d]) *
-                   qzen_bf16_bits_to_f32(key[kbase + d]);
-        }
-        sum *= scale;
-        shared[j] = sum;
-        if (sum > best) best = sum;
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0; k < 4u; k++) {
+        uint32_t d = lane + k * 32u;
+        if (d < head_dim)
+            q_reg[k] = qzen_bf16_bits_to_f32(query[qbase + d]) * scale;
     }
+    float maximum = -INFINITY;
     float total = 0.0f;
-    for (uint32_t j = 0; j <= row; j++) {
-        float weight = __expf(shared[j] - best);
-        shared[j] = weight;
+    for (uint32_t j = 0; j < keys; j++) {
+        size_t kbase = ((size_t)j * heads + head) * head_dim;
+        float partial = 0.0f;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t d = lane + k * 32u;
+            if (d < head_dim)
+                partial = fmaf(q_reg[k], qzen_bf16_bits_to_f32(key[kbase + d]),
+                               partial);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+        float score = partial;
+        float weight;
+        if (score > maximum) {
+            float rescale = (maximum == -INFINITY) ? 0.0f : __expf(maximum - score);
+            maximum = score;
+            total *= rescale;
+            for (uint32_t k = 0; k < 4u; k++) acc_reg[k] *= rescale;
+            weight = 1.0f;
+        } else {
+            weight = __expf(score - maximum);
+        }
         total += weight;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t d = lane + k * 32u;
+            if (d < head_dim)
+                acc_reg[k] = fmaf(weight, qzen_bf16_bits_to_f32(value[kbase + d]),
+                                  acc_reg[k]);
+        }
     }
     float inverse = 1.0f / total;
-    for (uint32_t d = 0; d < head_dim; d++) {
-        float sum = 0.0f;
-        for (uint32_t j = 0; j <= row; j++) {
-            size_t vbase = ((size_t)j * heads + head) * head_dim;
-            sum += shared[j] * inverse * qzen_bf16_bits_to_f32(value[vbase + d]);
-        }
-        output[qbase + d] = qzen_f32_to_bf16_bits(sum);
+    for (uint32_t k = 0; k < 4u; k++) {
+        uint32_t d = lane + k * 32u;
+        if (d < head_dim)
+            output[qbase + d] = qzen_f32_to_bf16_bits(acc_reg[k] * inverse);
     }
 }
 
@@ -12855,11 +12956,11 @@ int qzen_gpu_prefix_causal_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
         value->dtype != QZEN_GPU_BF16 || output->dtype != QZEN_GPU_BF16 ||
         query->elements < count || key->elements < count ||
         value->elements < count || output->elements < count ||
-        !prefix_rows || prefix_rows > sequence || !heads || !head_dim)
+        !prefix_rows || prefix_rows > sequence || !heads || !head_dim ||
+        head_dim > 128u)
         return qzen_gpu_fail(gpu, "invalid prefix causal request");
     dim3 blocks(prefix_rows, heads, 1);
-    qzen_prefix_causal_bf16_kernel<<<blocks, 1, prefix_rows * sizeof(float),
-                                   gpu->stream>>>(
+    qzen_prefix_causal_bf16_kernel<<<blocks, 32, 0, gpu->stream>>>(
         (const uint16_t *)query->device, (const uint16_t *)key->device,
         (const uint16_t *)value->device, (uint16_t *)output->device,
         prefix_rows, heads, head_dim, scale);
@@ -12867,48 +12968,67 @@ int qzen_gpu_prefix_causal_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
     return qzen_cuda_check(gpu, cudaGetLastError(), "qzen_prefix_causal_bf16");
 }
 
-/* Online-softmax attention for prefix rows with a per-row key limit.
- * No score scratch: each thread keeps the running max / sum / accumulator in
- * registers, so arbitrarily long reference prefixes are supported. */
+/* Warp-parallel online-softmax attention for prefix rows with a per-row key
+ * limit. Fixes the online-softmax weight bug (new max contributes weight 1.0,
+ * not exp(old_max - new_max), which previously caused 0/0 NaN on row 0) and
+ * eliminates 1-thread-per-block serialization and register spills. */
 __global__ static void qzen_prefix_limited_bf16_kernel(
     const uint16_t *query, const uint16_t *key, const uint16_t *value,
     const uint32_t *limits, uint16_t *output, uint32_t sequence,
     uint32_t limit_rows, uint32_t heads, uint32_t head_dim, float scale) {
     uint32_t row = (uint32_t)blockIdx.x;
     uint32_t head = (uint32_t)blockIdx.y;
+    uint32_t lane = (uint32_t)threadIdx.x;
     if (row >= limit_rows || head >= heads) return;
     uint32_t keys = limits[row];
     if (keys > sequence) keys = sequence;
     if (!keys) return;
     size_t qbase = ((size_t)row * heads + head) * head_dim;
-    float q[128];
-    for (uint32_t d = 0; d < head_dim; d++)
-        q[d] = qzen_bf16_bits_to_f32(query[qbase + d]) * scale;
+    float q_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint32_t k = 0; k < 4u; k++) {
+        uint32_t d = lane + k * 32u;
+        if (d < head_dim)
+            q_reg[k] = qzen_bf16_bits_to_f32(query[qbase + d]) * scale;
+    }
     float maximum = -INFINITY;
     float total = 0.0f;
-    float accumulator[128];
-    for (uint32_t d = 0; d < head_dim; d++) accumulator[d] = 0.0f;
     for (uint32_t j = 0; j < keys; j++) {
         size_t kbase = ((size_t)j * heads + head) * head_dim;
-        float score = 0.0f;
-        for (uint32_t d = 0; d < head_dim; d++)
-            score += q[d] * qzen_bf16_bits_to_f32(key[kbase + d]);
-        float factor;
-        if (score > maximum) {
-            factor = __expf(maximum - score);
-            maximum = score;
-            total *= factor;
-            for (uint32_t d = 0; d < head_dim; d++) accumulator[d] *= factor;
-        } else {
-            factor = __expf(score - maximum);
+        float partial = 0.0f;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t d = lane + k * 32u;
+            if (d < head_dim)
+                partial = fmaf(q_reg[k], qzen_bf16_bits_to_f32(key[kbase + d]),
+                               partial);
         }
-        total += factor;
-        for (uint32_t d = 0; d < head_dim; d++)
-            accumulator[d] += factor * qzen_bf16_bits_to_f32(value[kbase + d]);
+        for (int offset = 16; offset > 0; offset >>= 1)
+            partial += __shfl_xor_sync(0xffffffffu, partial, offset);
+        float score = partial;
+        float weight;
+        if (score > maximum) {
+            float rescale = (maximum == -INFINITY) ? 0.0f : __expf(maximum - score);
+            maximum = score;
+            total *= rescale;
+            for (uint32_t k = 0; k < 4u; k++) acc_reg[k] *= rescale;
+            weight = 1.0f;
+        } else {
+            weight = __expf(score - maximum);
+        }
+        total += weight;
+        for (uint32_t k = 0; k < 4u; k++) {
+            uint32_t d = lane + k * 32u;
+            if (d < head_dim)
+                acc_reg[k] = fmaf(weight, qzen_bf16_bits_to_f32(value[kbase + d]),
+                                  acc_reg[k]);
+        }
     }
     float inverse = 1.0f / total;
-    for (uint32_t d = 0; d < head_dim; d++)
-        output[qbase + d] = qzen_f32_to_bf16_bits(accumulator[d] * inverse);
+    for (uint32_t k = 0; k < 4u; k++) {
+        uint32_t d = lane + k * 32u;
+        if (d < head_dim)
+            output[qbase + d] = qzen_f32_to_bf16_bits(acc_reg[k] * inverse);
+    }
 }
 
 int qzen_gpu_prefix_limited_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
@@ -12929,7 +13049,7 @@ int qzen_gpu_prefix_limited_bf16(qzen_gpu *gpu, qzen_gpu_tensor *output,
         limit_rows > sequence || !heads || !head_dim || head_dim > 128)
         return qzen_gpu_fail(gpu, "invalid prefix-limited attention request");
     dim3 blocks(limit_rows, heads, 1);
-    qzen_prefix_limited_bf16_kernel<<<blocks, 1, 0, gpu->stream>>>(
+    qzen_prefix_limited_bf16_kernel<<<blocks, 32, 0, gpu->stream>>>(
         (const uint16_t *)query->device, (const uint16_t *)key->device,
         (const uint16_t *)value->device, (const uint32_t *)row_limits->device,
         (uint16_t *)output->device, sequence, limit_rows, heads, head_dim, scale);

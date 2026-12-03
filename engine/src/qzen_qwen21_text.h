@@ -41,6 +41,13 @@ int qzen_qwen21_text_prompt(const char *prompt, char *out, size_t size, char *er
 int qzen_qwen21_text_encode(const qzen_tokenizer *tokenizer, const char *prompt,
                           uint32_t **ids, size_t *count, char *error, size_t error_size);
 
+/* Template and tokenise WITHOUT dropping the system prefix up front, so the
+ * caller can run Qwen3-VL on the full sequence and slice hidden[drop..] after
+ * forward (matching Wan2GP / Diffusers). Sets *drop_out = QZEN_QWEN21_TEXT_DROP. */
+int qzen_qwen21_text_encode_full(const qzen_tokenizer *tokenizer, const char *prompt,
+                                 uint32_t **ids, size_t *count, size_t *drop_out,
+                                 char *error, size_t error_size);
+
 /* ids -> hidden [count][QZEN_QWEN21_TEXT_DIM], the last decoder layer output before
  * model.norm. trace (may be NULL) receives [QZEN_QWEN21_TEXT_LAYERS][DIM], the last
  * token after each layer, for localising a mismatch. */
@@ -54,6 +61,16 @@ int qzen_qwen21_text_encode_vision(const qzen_tokenizer *tokenizer,
                                    const char *prompt, const int *pad_counts,
                                    int image_count, uint32_t **ids, size_t *count,
                                    int32_t **pad_pos, char *error, size_t error_size);
+
+/* Full-sequence variant of qzen_qwen21_text_encode_vision(): keeps the system
+ * prefix for Qwen3-VL forward and returns pad positions in full-sequence
+ * coordinates together with *drop_out = QZEN_QWEN21_TEXT_DROP. */
+int qzen_qwen21_text_encode_vision_full(const qzen_tokenizer *tokenizer,
+                                        const char *prompt, const int *pad_counts,
+                                        int image_count, uint32_t **ids,
+                                        size_t *count, int32_t **pad_pos,
+                                        size_t *drop_out, char *error,
+                                        size_t error_size);
 
 /* Same forward as qzen_qwen21_text_forward(), but overwrites the listed token
  * rows with `visual` ([pad_n][4096]) before layer 0 and adds `deep[i]` after

@@ -160,6 +160,22 @@ int qzen_zpipe_denoise_control(const qzen_zimage_pipeline *pipe,
                      void (*progress)(uint32_t step, uint32_t steps),
                      char *error, size_t error_size);
 
+/* Extended denoise hooks carrying an opaque context and cooperative
+ * cancellation: returning non-zero from `progress` aborts before the next step. */
+int qzen_zpipe_denoise_ex(const qzen_zimage_pipeline *pipe, const float *cap_feats,
+                          uint32_t cap_len, float *latents, uint32_t latent_h,
+                          uint32_t latent_w,
+                          int (*progress)(uint32_t step, uint32_t steps, void *opaque),
+                          void *opaque, char *error, size_t error_size);
+
+int qzen_zpipe_denoise_control_ex(const qzen_zimage_pipeline *pipe,
+                          qzen_zimage_control *control,
+                          const float *control_context, float context_scale,
+                          const float *cap_feats, uint32_t cap_len,
+                          float *latents, uint32_t latent_h, uint32_t latent_w,
+                          int (*progress)(uint32_t step, uint32_t steps, void *opaque),
+                          void *opaque, char *error, size_t error_size);
+
 /* Minimal PNG writer (8-bit RGB, stored deflate, no external deps). */
 int qzen_png_write_rgb8(const char *path, uint32_t width, uint32_t height,
                       const uint8_t *rgb, char *error, size_t error_size);

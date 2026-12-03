@@ -409,21 +409,17 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
     if (sample->init_latent) {
         first_step = qzen_qwen21_edit_start(sample->sigmas, sample->steps, sample->strength);
         if (outpainting) {
-            /* Red Canvas on an img2img sampler: WanGP starts from pure noise
-             * because its DiT sees the red canvas as a condition PREFIX. We
-             * have no prefix, so instead we start the masked cells (new
-             * margins + painted interior) from full noise at sigmas[0] and
-             * the kept source cells at sigmas[first_step]. That gives the
-             * margins the whole schedule while still preserving the source. */
-            const float keep = sample->sigmas[first_step];
-            const float full = sample->sigmas[0];
+            /* Red Canvas on an img2img sampler: masked cells (margins + painted
+             * interior) start from full noise at sigmas[0], kept cells start at
+             * sigmas[0] too when step_offset == 0 so step 0 matches the DiT
+             * noise level, and kept cells stay pinned to the reference trajectory
+             * for masked_steps steps. */
+            const float start_sigma = sample->sigmas[0];
             for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {
                 for (int token = 0; token < tokens; token++) {
                     const size_t index = (size_t)channel * tokens + token;
-                    const float sigma = (sample->latent_mask &&
-                                         sample->latent_mask[token]) ? full : keep;
-                    grid[index] = (1.0f - sigma) * sample->init_latent[index] +
-                                  sigma * sample->latent[index];
+                    grid[index] = (1.0f - start_sigma) * sample->init_latent[index] +
+                                  start_sigma * sample->latent[index];
                 }
             }
         } else {
@@ -447,31 +443,38 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
     if (sample->latent_mask) {
         float fraction = sample->masking_strength;
         if (!(fraction > 0.0f) || fraction > 1.0f) fraction = 1.0f;
-        const int remaining = sample->steps - first_step;
+        const int remaining = sample->steps - step_offset;
         masked_steps = (int)ceil((double)remaining * (double)fraction);
         if (masked_steps > remaining) masked_steps = remaining;
         if (masked_steps < 1) masked_steps = 1;
     }
+    int cfg_norm_enabled = 1;
+    {
+        const char *env = getenv("QZEN_Q21_CFG_NORM");
+        if (env && (!strcmp(env, "0") || !strcmp(env, "false") || !strcmp(env, "no")))
+            cfg_norm_enabled = 0;
+    }
     for (int step = step_offset; step < sample->steps; step++) {
+        if (sample->should_cancel && sample->should_cancel(sample->cancel_opaque)) {
+            snprintf(error, error_size, "cancelled");
+            goto done;
+        }
         const float sigma = sample->sigmas[step];
         const float next = sample->sigmas[step + 1];
         if (on_progress)
             on_progress("dit", step - step_offset, sample->steps - step_offset, opaque);
         /* WanGP refines the inpainted region with LanPaint before every
-         * sampler step except the last one. Each inner iteration costs one
-         * (turbo) or two (base CFG) DiT evaluations. */
-        if (lanpaint && step < sample->steps - 1 &&
+         * sampler step except the last one (and skip sigma >= 1.0 where signal
+         * weight 1 - sigma is zero). */
+        if (lanpaint && step < sample->steps - 1 && sigma < 1.0f &&
             !q21_lp_refine(dit, sample, grid, tokens, sigma, step,
                            lp_r, tokens_major, lp_m, lp_mnew,
                            positive, negative, error, error_size)) {
             goto done;
         }
-        /* channel major -> token major for the DiT */
-        for (int token = 0; token < tokens; token++) {
-            for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {
-                tokens_major[(size_t)token * Q21_LATENT_CHANNELS + channel] =
-                    grid[(size_t)channel * tokens + token];
-            }
+        if (sample->should_cancel && sample->should_cancel(sample->cancel_opaque)) {
+            snprintf(error, error_size, "cancelled");
+            goto done;
         }
         if (!q21_velocity_refs(dit, sample->text, sample->text_tokens, grid,
                                sample->height, sample->width, sigma,
@@ -481,18 +484,33 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
                                error_size)) {
             goto done;
         }
-        if (negative) {
+        if (negative && sample->guidance != 1.0f) {
+            if (sample->should_cancel && sample->should_cancel(sample->cancel_opaque)) {
+                snprintf(error, error_size, "cancelled");
+                goto done;
+            }
+            /* Unconditional pass uses plain text without image_pad_mask, so pass
+             * ref_count = 0 to avoid mismatched joint-layout bookkeeping. */
             if (!q21_velocity_refs(dit, sample->negative,
                                    sample->negative_tokens, grid,
                                    sample->height, sample->width, sigma,
-                                   sample->image_refs, sample->ref_heights,
-                                   sample->ref_widths, sample->ref_count,
+                                   NULL, NULL, NULL, 0,
                                    NULL, negative, error, error_size)) {
                 goto done;
             }
-            for (size_t index = 0; index < (size_t)tokens * Q21_LATENT_CHANNELS; index++) {
-                positive[index] =
-                    negative[index] + sample->guidance * (positive[index] - negative[index]);
+            const size_t total_elems = (size_t)tokens * Q21_LATENT_CHANNELS;
+            double pos_sq = 0.0, cfg_sq = 0.0;
+            for (size_t index = 0; index < total_elems; index++) {
+                float p = positive[index];
+                float c = negative[index] + sample->guidance * (p - negative[index]);
+                pos_sq += (double)p * (double)p;
+                cfg_sq += (double)c * (double)c;
+                positive[index] = c;
+            }
+            if (cfg_norm_enabled && cfg_sq > 1e-16 && pos_sq > 0.0) {
+                float ratio = (float)sqrt(pos_sq / cfg_sq);
+                for (size_t index = 0; index < total_elems; index++)
+                    positive[index] *= ratio;
             }
         }
         const float delta = next - sigma;
@@ -503,11 +521,8 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
             }
         }
         /* WanGP: known = original * (1 - sigma_next) + noise * sigma_next;
-         * latents = known * (1 - mask) + latents * mask. The grid is channel
-         * major, the mask is token major [height*width]. Only the first
-         * masked_steps iterations pin the unmasked cells; after that the whole
-         * image evolves freely so the regenerated area blends in. */
-        if (sample->latent_mask && step < first_step + masked_steps) {
+         * latents = known * (1 - mask) + latents * mask. */
+        if (sample->latent_mask && step < step_offset + masked_steps) {
             const float keep = 1.0f - next;
             for (int token = 0; token < tokens; token++) {
                 if (sample->latent_mask[token]) continue;
@@ -518,6 +533,10 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
                 }
             }
         }
+    }
+    if (sample->should_cancel && sample->should_cancel(sample->cancel_opaque)) {
+        snprintf(error, error_size, "cancelled");
+        goto done;
     }
     /* z * std + mean, channel major, then the decoder */
     for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {

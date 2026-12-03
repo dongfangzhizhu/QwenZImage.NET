@@ -95,6 +95,10 @@ typedef struct {
     /* One byte per positive text token; 1 marks an <|image_pad|> slot that
      * expands to four DiT latent rows. NULL keeps the legacy layout. */
     const uint8_t *image_pad_mask;
+    /* Optional cooperative cancellation predicate polled before each DiT step
+     * and before VAE decode. Returning non-zero aborts immediately. */
+    int (*should_cancel)(void *opaque);
+    void *cancel_opaque;
 } qzen_qwen21_sample;
 
 /* Phase progress for the resident service: "dit" with (step, steps) before each

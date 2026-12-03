@@ -43,6 +43,30 @@ public sealed class QziClientOptions
     public string? ZImageControlDirectory { get; init; }
 
     /// <summary>
+    /// Per-component Z-Image DiT override (file or directory, any supported format).
+    /// Scoped as <c>QZI_ZIMAGE_DIT_DIR</c> around engine creation.
+    /// </summary>
+    public string? ZImageDitDirectory { get; init; }
+
+    /// <summary>
+    /// Per-component Z-Image VAE override (file or directory).
+    /// Scoped as <c>QZI_ZIMAGE_VAE_DIR</c> around engine creation.
+    /// </summary>
+    public string? ZImageVaeDirectory { get; init; }
+
+    /// <summary>
+    /// Per-component Z-Image text encoder override (file or directory).
+    /// Scoped as <c>QZI_ZIMAGE_TEXT_DIR</c> around engine creation.
+    /// </summary>
+    public string? ZImageTextDirectory { get; init; }
+
+    /// <summary>
+    /// Per-component Z-Image tokenizer.json override.
+    /// Scoped as <c>QZI_ZIMAGE_TOKENIZER_PATH</c> around engine creation.
+    /// </summary>
+    public string? ZImageTokenizerPath { get; init; }
+
+    /// <summary>
     /// Path to <c>QwenZImage.config.json</c>. When set, it is scoped as the
     /// <c>QZI_CONFIG</c> environment variable around engine creation so the
     /// native backend reads the very same file (including platform overrides

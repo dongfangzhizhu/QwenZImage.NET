@@ -63,7 +63,7 @@ struct qzen_qwen21_vision {
 static uint16_t q21v_bf16(float value) {
     uint32_t bits;
     memcpy(&bits, &value, sizeof(bits));
-    return (uint16_t)((bits + 0x8000u + ((bits >> 16) & 1u)) >> 16);
+    return (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
 static float q21v_f32(uint16_t half) {
@@ -322,6 +322,22 @@ static int q21v_attention_cpu(float *out, const float *q, const float *k,
     return 1;
 }
 
+static int q21v_attention_cpu_segmented(float *out, const float *q,
+                                        const float *k, const float *v,
+                                        const uint32_t *img_patches,
+                                        int image_count) {
+    size_t offset = 0;
+    for (int img = 0; img < image_count; img++) {
+        uint32_t len = img_patches[img];
+        size_t stride = offset * Q21V_HEADS * Q21V_HEAD_DIM;
+        if (!q21v_attention_cpu(out + stride, q + stride, k + stride,
+                                v + stride, len))
+            return 0;
+        offset += len;
+    }
+    return 1;
+}
+
 static int q21v_merger_cpu(qzen_qwen21_vision *vision, const char *prefix,
                            const float *hidden, uint32_t seq, int postshuffle,
                            float *out, char *error, size_t error_size) {
@@ -460,28 +476,36 @@ static int q21v_forward_cpu(qzen_qwen21_vision *vision,
     free(patch_weight); free(patch_bias); free(pos);
     patch_weight = patch_bias = pos = NULL;
 
+    uint32_t *img_patches = malloc((size_t)count * sizeof(*img_patches));
+    if (!img_patches) {
+        snprintf(error, error_size, "out of memory for visual patch counts");
+        goto done;
+    }
+    for (int image = 0; image < count; image++)
+        img_patches[image] = (widths[image] / 16u) * (heights[image] / 16u);
+
     float *local_deep[QZEN_QWEN21_VIS_DEEPSTACK] = {NULL, NULL, NULL};
     char name[256];
     for (int layer = 0; layer < Q21V_DEPTH; layer++) {
-        for (int i = 0; i < QZEN_QWEN21_VIS_HIDDEN; i++) normed[i] = 0;
-        for (uint32_t token = 0; token < seq; token++) {
-            float *src = hidden + (size_t)token * QZEN_QWEN21_VIS_HIDDEN;
-            float *dst = normed + (size_t)token * QZEN_QWEN21_VIS_HIDDEN;
+        {
             uint64_t dim[1] = {QZEN_QWEN21_VIS_HIDDEN};
             char wname[256], bname[256];
-            /* Norms are small; loading them per layer keeps peak RAM flat. */
             snprintf(wname, sizeof(wname), "visual.blocks.%d.norm1.weight", layer);
             snprintf(bname, sizeof(bname), "visual.blocks.%d.norm1.bias", layer);
             float *w = q21v_read(vision->header, wname, 1, dim, 0, error, error_size);
             float *b = q21v_read(vision->header, bname, 1, dim, 0, error, error_size);
-            if (!w || !b) { free(w); free(b); goto done; }
-            q21v_layer_norm(src, w, b, dst, QZEN_QWEN21_VIS_HIDDEN);
+            if (!w || !b) { free(w); free(b); free(img_patches); goto done; }
+            for (uint32_t token = 0; token < seq; token++) {
+                float *src = hidden + (size_t)token * QZEN_QWEN21_VIS_HIDDEN;
+                float *dst = normed + (size_t)token * QZEN_QWEN21_VIS_HIDDEN;
+                q21v_layer_norm(src, w, b, dst, QZEN_QWEN21_VIS_HIDDEN);
+            }
             free(w); free(b);
         }
-        snprintf(name, sizeof(name), "visual.blocks.%d.attn.qkv", layer);
+        snprintf(name, sizeof(name), "visual.blocks.%d.attn.qkv.weight", layer);
         if (!q21v_linear_cpu(vision, name, normed, qkv, seq,
                              QZEN_QWEN21_VIS_HIDDEN, Q21V_QKV, 64,
-                             error, error_size)) goto done;
+                             error, error_size)) { free(img_patches); goto done; }
         for (uint32_t token = 0; token < seq; token++) {
             const float *row = qkv + (size_t)token * Q21V_QKV;
             for (int head = 0; head < Q21V_HEADS; head++) {
@@ -494,23 +518,41 @@ static int q21v_forward_cpu(qzen_qwen21_vision *vision,
             }
         }
         q21v_rotate_qk(q, k, seq, cos, sin);
-        if (!q21v_attention_cpu(attn, q, k, v, seq)) {
+        if (!q21v_attention_cpu_segmented(attn, q, k, v, img_patches, count)) {
+            free(img_patches);
             snprintf(error, error_size, "out of memory for visual attention");
             goto done;
         }
-        for (uint32_t token = 0; token < seq; token++) {
-            float *dst = attn + (size_t)token * QZEN_QWEN21_VIS_HIDDEN;
-            float reordered[QZEN_QWEN21_VIS_HIDDEN];
-            for (int head = 0; head < Q21V_HEADS; head++)
-                memcpy(reordered + head * Q21V_HEAD_DIM,
-                       dst + head * Q21V_HEAD_DIM,
-                       Q21V_HEAD_DIM * sizeof(float));
-            memcpy(dst, reordered, sizeof(reordered));
-        }
-        snprintf(name, sizeof(name), "visual.blocks.%d.attn.proj", layer);
+        snprintf(name, sizeof(name), "visual.blocks.%d.attn.proj.weight", layer);
         if (!q21v_linear_cpu(vision, name, attn, proj, seq,
                              QZEN_QWEN21_VIS_HIDDEN, QZEN_QWEN21_VIS_HIDDEN, 64,
-                             error, error_size)) goto done;
+                             error, error_size)) { free(img_patches); goto done; }
+        for (size_t i = 0; i < (size_t)seq * QZEN_QWEN21_VIS_HIDDEN; i++)
+            hidden[i] += proj[i];
+        {
+            uint64_t dim[1] = {QZEN_QWEN21_VIS_HIDDEN};
+            char wname[256], bname[256];
+            snprintf(wname, sizeof(wname), "visual.blocks.%d.norm2.weight", layer);
+            snprintf(bname, sizeof(bname), "visual.blocks.%d.norm2.bias", layer);
+            float *w = q21v_read(vision->header, wname, 1, dim, 0, error, error_size);
+            float *b = q21v_read(vision->header, bname, 1, dim, 0, error, error_size);
+            if (!w || !b) { free(w); free(b); free(img_patches); goto done; }
+            for (uint32_t token = 0; token < seq; token++) {
+                q21v_layer_norm(hidden + (size_t)token * QZEN_QWEN21_VIS_HIDDEN,
+                                w, b, normed + (size_t)token * QZEN_QWEN21_VIS_HIDDEN,
+                                QZEN_QWEN21_VIS_HIDDEN);
+            }
+            free(w); free(b);
+        }
+        snprintf(name, sizeof(name), "visual.blocks.%d.mlp.linear_fc1.weight", layer);
+        if (!q21v_linear_cpu(vision, name, normed, mlp, seq,
+                             QZEN_QWEN21_VIS_HIDDEN, Q21V_INTER, 64,
+                             error, error_size)) { free(img_patches); goto done; }
+        q21v_gelu_tanh(mlp, (size_t)seq * Q21V_INTER);
+        snprintf(name, sizeof(name), "visual.blocks.%d.mlp.linear_fc2.weight", layer);
+        if (!q21v_linear_cpu(vision, name, mlp, proj, seq,
+                             Q21V_INTER, QZEN_QWEN21_VIS_HIDDEN, 16,
+                             error, error_size)) { free(img_patches); goto done; }
         for (size_t i = 0; i < (size_t)seq * QZEN_QWEN21_VIS_HIDDEN; i++)
             hidden[i] += proj[i];
         for (int slot = 0; slot < QZEN_QWEN21_VIS_DEEPSTACK; slot++) {
@@ -521,33 +563,10 @@ static int q21v_forward_cpu(qzen_qwen21_vision *vision,
             snprintf(prefix, sizeof(prefix), "visual.deepstack_merger_list.%d", slot);
             if (!local_deep[slot] ||
                 !q21v_merger_cpu(vision, prefix, hidden, seq, 1, local_deep[slot],
-                                 error, error_size)) goto done;
+                                 error, error_size)) { free(img_patches); goto done; }
         }
-        for (uint32_t token = 0; token < seq; token++) {
-            uint64_t dim[1] = {QZEN_QWEN21_VIS_HIDDEN};
-            char wname[256], bname[256];
-            snprintf(wname, sizeof(wname), "visual.blocks.%d.norm2.weight", layer);
-            snprintf(bname, sizeof(bname), "visual.blocks.%d.norm2.bias", layer);
-            float *w = q21v_read(vision->header, wname, 1, dim, 0, error, error_size);
-            float *b = q21v_read(vision->header, bname, 1, dim, 0, error, error_size);
-            if (!w || !b) { free(w); free(b); goto done; }
-            q21v_layer_norm(hidden + (size_t)token * QZEN_QWEN21_VIS_HIDDEN,
-                            w, b, normed + (size_t)token * QZEN_QWEN21_VIS_HIDDEN,
-                            QZEN_QWEN21_VIS_HIDDEN);
-            free(w); free(b);
-        }
-        snprintf(name, sizeof(name), "visual.blocks.%d.mlp.linear_fc1", layer);
-        if (!q21v_linear_cpu(vision, name, normed, mlp, seq,
-                             QZEN_QWEN21_VIS_HIDDEN, Q21V_INTER, 64,
-                             error, error_size)) goto done;
-        q21v_gelu_tanh(mlp, (size_t)seq * Q21V_INTER);
-        snprintf(name, sizeof(name), "visual.blocks.%d.mlp.linear_fc2", layer);
-        if (!q21v_linear_cpu(vision, name, mlp, proj, seq,
-                             Q21V_INTER, QZEN_QWEN21_VIS_HIDDEN, 16,
-                             error, error_size)) goto done;
-        for (size_t i = 0; i < (size_t)seq * QZEN_QWEN21_VIS_HIDDEN; i++)
-            hidden[i] += proj[i];
     }
+    free(img_patches);
     *merged = malloc((size_t)merged_tokens * QZEN_QWEN21_VIS_OUT * sizeof(float));
     if (!*merged ||
         !q21v_merger_cpu(vision, "visual.merger", hidden, seq, 0, *merged,
@@ -705,6 +724,7 @@ done:
 
 static int q21v_gpu_block(qzen_qwen21_vision *vision, int layer,
                           const float *cos, const float *sin, uint32_t seq,
+                          const uint32_t *img_patches, int image_count,
                           char *error, size_t error_size) {
     q21v_gpu *ctx = vision->gpu;
     char name[256];
@@ -780,20 +800,61 @@ static int q21v_gpu_block(qzen_qwen21_vision *vision, int layer,
         k_raw[i] = q21v_bf16(kf[i]);
     }
     free(qf); free(kf);
-    if (!qzen_gpu_tensor_write_bf16(ctx->q, q_raw, hidden_count) ||
-        !qzen_gpu_tensor_write_bf16(ctx->k, k_raw, hidden_count) ||
-        !qzen_gpu_tensor_write_bf16(ctx->v, v_raw, hidden_count)) {
-        free(v_raw);
-        snprintf(error, error_size, "visual qkv upload failed: %s",
-                 qzen_gpu_error(ctx->gpu));
-        goto done;
-    }
-    free(v_raw); v_raw = NULL;
-    if (!qzen_gpu_sdpa_bf16(ctx->gpu, ctx->attn, ctx->q, ctx->k, ctx->v,
-                            seq, Q21V_HEADS, Q21V_HEAD_DIM, Q21V_ATTN_SCALE)) {
-        snprintf(error, error_size, "visual attention failed: %s",
-                 qzen_gpu_error(ctx->gpu));
-        goto done;
+    if (image_count <= 1) {
+        if (!qzen_gpu_tensor_write_bf16(ctx->q, q_raw, hidden_count) ||
+            !qzen_gpu_tensor_write_bf16(ctx->k, k_raw, hidden_count) ||
+            !qzen_gpu_tensor_write_bf16(ctx->v, v_raw, hidden_count)) {
+            free(v_raw);
+            snprintf(error, error_size, "visual qkv upload failed: %s",
+                     qzen_gpu_error(ctx->gpu));
+            goto done;
+        }
+        free(v_raw); v_raw = NULL;
+        if (!qzen_gpu_sdpa_bf16(ctx->gpu, ctx->attn, ctx->q, ctx->k, ctx->v,
+                                seq, Q21V_HEADS, Q21V_HEAD_DIM, Q21V_ATTN_SCALE)) {
+            snprintf(error, error_size, "visual attention failed: %s",
+                     qzen_gpu_error(ctx->gpu));
+            goto done;
+        }
+    } else {
+        /* Per-image block-diagonal attention (cu_seqlens): each reference image
+         * attends only over its own patches so multi-ref features never mix. */
+        uint16_t *attn_raw = malloc(hidden_count * sizeof(*attn_raw));
+        if (!attn_raw) {
+            free(v_raw);
+            snprintf(error, error_size, "out of memory for multi-ref visual attn");
+            goto done;
+        }
+        size_t off_tokens = 0;
+        for (int img = 0; img < image_count; img++) {
+            uint32_t len = img_patches[img];
+            size_t seg_count = (size_t)len * QZEN_QWEN21_VIS_HIDDEN;
+            size_t off_elems = off_tokens * QZEN_QWEN21_VIS_HIDDEN;
+            if (!qzen_gpu_tensor_write_bf16(ctx->q, q_raw + off_elems, seg_count) ||
+                !qzen_gpu_tensor_write_bf16(ctx->k, k_raw + off_elems, seg_count) ||
+                !qzen_gpu_tensor_write_bf16(ctx->v, v_raw + off_elems, seg_count) ||
+                !qzen_gpu_sdpa_bf16(ctx->gpu, ctx->proj, ctx->q, ctx->k, ctx->v,
+                                    len, Q21V_HEADS, Q21V_HEAD_DIM,
+                                    Q21V_ATTN_SCALE) ||
+                !qzen_gpu_tensor_read_bf16(ctx->proj, attn_raw + off_elems,
+                                           seg_count)) {
+                free(attn_raw);
+                free(v_raw);
+                snprintf(error, error_size, "visual segmented attention failed: %s",
+                         qzen_gpu_error(ctx->gpu));
+                goto done;
+            }
+            off_tokens += len;
+        }
+        free(v_raw); v_raw = NULL;
+        int uploaded_attn = qzen_gpu_tensor_write_bf16(ctx->attn, attn_raw,
+                                                       hidden_count);
+        free(attn_raw);
+        if (!uploaded_attn) {
+            snprintf(error, error_size, "visual attn upload failed: %s",
+                     qzen_gpu_error(ctx->gpu));
+            goto done;
+        }
     }
 
     snprintf(name, sizeof(name), "visual.blocks.%d.attn.proj.weight", layer);
@@ -1094,9 +1155,20 @@ static int q21v_forward_gpu(qzen_qwen21_vision *vision,
         goto done;
     }
 
+    uint32_t *img_patches = malloc((size_t)count * sizeof(*img_patches));
+    if (!img_patches) {
+        snprintf(error, error_size, "out of memory for visual patch counts");
+        goto done;
+    }
+    for (int image = 0; image < count; image++)
+        img_patches[image] = (widths[image] / 16u) * (heights[image] / 16u);
+
     for (int layer = 0; layer < Q21V_DEPTH; layer++) {
-        if (!q21v_gpu_block(vision, layer, cos, sin, seq, error, error_size))
+        if (!q21v_gpu_block(vision, layer, cos, sin, seq, img_patches, count,
+                            error, error_size)) {
+            free(img_patches);
             goto done;
+        }
         for (int slot = 0; slot < QZEN_QWEN21_VIS_DEEPSTACK; slot++) {
             if (q21v_deepstack_layers[slot] != layer) continue;
             deep[slot] = malloc((size_t)merged_tokens * QZEN_QWEN21_VIS_OUT *
@@ -1104,10 +1176,13 @@ static int q21v_forward_gpu(qzen_qwen21_vision *vision,
             char prefix[128];
             snprintf(prefix, sizeof(prefix), "visual.deepstack_merger_list.%d", slot);
             if (!deep[slot] || !q21v_gpu_merger(vision, prefix, 1, seq,
-                                                deep[slot], error, error_size))
+                                                deep[slot], error, error_size)) {
+                free(img_patches);
                 goto done;
+            }
         }
     }
+    free(img_patches);
     *merged = malloc((size_t)merged_tokens * QZEN_QWEN21_VIS_OUT * sizeof(float));
     if (!*merged || !q21v_gpu_merger(vision, "visual.merger", 0, seq, *merged,
                                      error, error_size)) goto done;

@@ -275,7 +275,7 @@ static int qzen_utf8_decode(const char *text, size_t length, size_t offset,
         if ((second & 0xc0) != 0x80 || (third & 0xc0) != 0x80) return 0;
         *value = ((uint32_t)(first & 0x0f) << 12) |
                  ((uint32_t)(second & 0x3f) << 6) | (third & 0x3f);
-        if (*value < 0x800) return 0;
+        if (*value < 0x800 || (*value >= 0xd800 && *value <= 0xdfff)) return 0;
         *units = 3;
         return 1;
     }
@@ -677,7 +677,9 @@ static int qzen_bpe(const qzen_tokenizer *tokenizer, const char *piece,
         for (size_t index = 0; index < symbols.count;) {
             if (index + 1 < symbols.count && !strcmp(symbols.items[index], left) &&
                 !strcmp(symbols.items[index + 1], right)) {
-                if (!qzen_str_array_push(&next, qzen_strdup(merged))) {
+                char *copy = qzen_strdup(merged);
+                if (!copy || !qzen_str_array_push(&next, copy)) {
+                    free(copy);
                     free(merged);
                     free(encoded);
                     qzen_str_array_free(&symbols);
@@ -687,7 +689,9 @@ static int qzen_bpe(const qzen_tokenizer *tokenizer, const char *piece,
                 }
                 index += 2;
             } else {
-                if (!qzen_str_array_push(&next, qzen_strdup(symbols.items[index]))) {
+                char *copy = qzen_strdup(symbols.items[index]);
+                if (!copy || !qzen_str_array_push(&next, copy)) {
+                    free(copy);
                     free(merged);
                     free(encoded);
                     qzen_str_array_free(&symbols);
@@ -777,23 +781,40 @@ static int qzen_added_match(const qzen_tokenizer *tokenizer, const char *text,
                           size_t start, size_t *match_start, size_t *match_len,
                           const char **token) {
     size_t text_len = strlen(text);
+    if (start >= text_len) return 0;
     int found = 0;
+    const char *region = text + start;
+    size_t region_len = text_len - start;
     for (size_t index = 0; index < tokenizer->added_alternatives_count; index++) {
         const char *candidate = tokenizer->added_alternatives[index];
         size_t candidate_len = strlen(candidate);
-        if (candidate_len == 0 || start + candidate_len > text_len) continue;
-        const char *region = text + start;
-        size_t region_len = text_len - start;
-        for (size_t offset = 0; offset + candidate_len <= region_len; offset++) {
-            if (memcmp(region + offset, candidate, candidate_len) != 0) continue;
-            size_t location = start + offset;
-            if (!found || location < *match_start ||
-                (location == *match_start && candidate_len > *match_len)) {
-                *match_start = location;
-                *match_len = candidate_len;
-                *token = candidate;
-                found = 1;
+        if (candidate_len == 0 || candidate_len > region_len) continue;
+        /* Stop scanning once offset passes the earliest match already found,
+         * and use memchr to jump straight to candidate[0]. This eliminates the
+         * O(N^2 * M) cliff on prompts with thousands of <|image_pad|> tokens. */
+        size_t max_offset = region_len - candidate_len;
+        if (found) {
+            size_t best_rel = *match_start - start;
+            if (best_rel < max_offset) max_offset = best_rel;
+        }
+        const char *p = region;
+        const char *limit = region + max_offset + 1;
+        while (p < limit) {
+            const char *hit = memchr(p, (unsigned char)candidate[0],
+                                     (size_t)(limit - p));
+            if (!hit) break;
+            if (memcmp(hit, candidate, candidate_len) == 0) {
+                size_t location = start + (size_t)(hit - region);
+                if (!found || location < *match_start ||
+                    (location == *match_start && candidate_len > *match_len)) {
+                    *match_start = location;
+                    *match_len = candidate_len;
+                    *token = candidate;
+                    found = 1;
+                }
+                break;
             }
+            p = hit + 1;
         }
     }
     return found;

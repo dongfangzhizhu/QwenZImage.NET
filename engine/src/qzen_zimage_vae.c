@@ -471,7 +471,9 @@ static void zvae_group_norm(const zvae_norm *norm, uint32_t groups, float eps,
             }
             double count = (double)per_group * plane;
             float mean = (float)(sum / count);
-            float variance = (float)(sum_sq / count - (double)mean * mean);
+            double var_d = sum_sq / count - (double)mean * mean;
+            if (var_d < 0.0) var_d = 0.0;
+            float variance = (float)var_d;
             float inverse = 1.0f / sqrtf(variance + eps);
             for (uint32_t c = c_begin; c < c_begin + per_group; c++) {
                 float *channel = data + (size_t)c * plane;
@@ -515,11 +517,13 @@ static void zvae_conv3x3_forward(const zvae_conv3x3 *conv, const float *input,
                         const float *in_row =
                             in_plane + (size_t)((int32_t)y + y_offset) * width;
                         float *out_row = out_plane + (size_t)y * width;
-                        out_row[0] += w1 * in_row[0] + w2 * in_row[1];
-                        for (uint32_t x = 1; x < width - 1; x++) {
-                            out_row[x] += w0 * in_row[x - 1] + w1 * in_row[x] + w2 * in_row[x + 1];
-                        }
-                        if (width > 1) {
+                        if (width == 1) {
+                            out_row[0] += w1 * in_row[0];
+                        } else {
+                            out_row[0] += w1 * in_row[0] + w2 * in_row[1];
+                            for (uint32_t x = 1; x < width - 1; x++) {
+                                out_row[x] += w0 * in_row[x - 1] + w1 * in_row[x] + w2 * in_row[x + 1];
+                            }
                             out_row[width - 1] += w0 * in_row[width - 2] + w1 * in_row[width - 1];
                         }
                     }
@@ -542,6 +546,16 @@ static void zvae_conv3x3_stride2_forward(const zvae_conv3x3 *conv,
     const uint32_t out_w = width / 2;
     const size_t in_plane = (size_t)height * width;
     const size_t out_plane = (size_t)out_h * out_w;
+    /* Diffusers / Flux / Z-Image AutoencoderKL Downsample2D uses asymmetric
+     * padding (left=0, right=1, top=0, bottom=1) with stride-2 3x3 conv,
+     * i.e. iy = 2*y + ky, ix = 2*x + kx. Set QZEN_ZVAE_ENC_ASYM_PAD=0 to
+     * restore the legacy symmetric pad=1 offset. */
+    int32_t pad_offset = 0;
+    {
+        const char *env = getenv("QZEN_ZVAE_ENC_ASYM_PAD");
+        if (env && (!strcmp(env, "0") || !strcmp(env, "false") || !strcmp(env, "no")))
+            pad_offset = -1;
+    }
     {
         int64_t o;
 #ifdef _OPENMP
@@ -559,12 +573,12 @@ static void zvae_conv3x3_stride2_forward(const zvae_conv3x3 *conv,
                     for (uint32_t kx = 0; kx < 3; kx++) {
                         const float wk = w[ky * 3 + kx];
                         for (uint32_t y = 0; y < out_h; y++) {
-                            int32_t iy = (int32_t)(2 * y) + (int32_t)ky - 1;
+                            int32_t iy = (int32_t)(2 * y) + (int32_t)ky + pad_offset;
                             if (iy < 0 || iy >= (int32_t)height) continue;
                             const float *in_row = in_p + (size_t)iy * width;
                             float *out_row = out_p + (size_t)y * out_w;
                             for (uint32_t x = 0; x < out_w; x++) {
-                                int32_t ix = (int32_t)(2 * x) + (int32_t)kx - 1;
+                                int32_t ix = (int32_t)(2 * x) + (int32_t)kx + pad_offset;
                                 if (ix < 0 || ix >= (int32_t)width) continue;
                                 out_row[x] += wk * in_row[ix];
                             }

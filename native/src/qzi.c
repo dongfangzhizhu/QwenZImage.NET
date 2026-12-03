@@ -43,7 +43,8 @@ typedef pthread_mutex_t qzi_mutex;
 struct qzi_engine {
     qzi_backend     backend;
     void           *context;
-    qzi_mutex       mutex;
+    qzi_mutex       mutex;       /* single-flight lock held during generation/unload */
+    qzi_mutex       stats_mutex; /* short-lived lock for served/rejected/busy/resident */
     double          started;
     uint64_t        served;
     uint64_t        rejected;
@@ -74,6 +75,15 @@ static void mutex_destroy(qzi_mutex *m)
     DeleteCriticalSection(m);
 #else
     pthread_mutex_destroy(m);
+#endif
+}
+
+static void mutex_lock(qzi_mutex *m)
+{
+#if defined(_WIN32)
+    EnterCriticalSection(m);
+#else
+    pthread_mutex_lock(m);
 #endif
 }
 
@@ -623,8 +633,9 @@ static void qzi_normalize_qwen21_identity_ref(
     out->reference_count = request->reference_count;
     out->identity_ref_weight = request->identity_ref_weight == 0.0f
         ? QZI_IDENTITY_REF_DEFAULT_WEIGHT : request->identity_ref_weight;
-    out->reference_encode_max_side = request->reference_encode_max_side == 0u
-        ? QZI_REFERENCE_ENCODE_DEFAULT_MAX_SIDE : request->reference_encode_max_side;
+    /* Keep 0 as the sentinel so the backend can apply its active low-VRAM
+     * reference_encode_cap (768 on high/balanced, 512 on low, 384 on lowest). */
+    out->reference_encode_max_side = request->reference_encode_max_side;
     out->flags = 0;
 }
 
@@ -943,9 +954,11 @@ QZI_API qzi_status qzi_engine_create(const qzi_engine_config *config,
     engine->started = qzi_now_seconds();
     engine->memory_profile = QZI_MEMORY_AUTO;
     mutex_init(&engine->mutex);
+    mutex_init(&engine->stats_mutex);
 
     status = engine->backend.init(&engine->context, config, error, error_cap);
     if (status != QZI_OK) {
+        mutex_destroy(&engine->stats_mutex);
         mutex_destroy(&engine->mutex);
         free(engine);
         if (error[0] == '\0')
@@ -953,15 +966,13 @@ QZI_API qzi_status qzi_engine_create(const qzi_engine_config *config,
         return status;
     }
 
-    /* QZI_MEMORY_PROFILE (published by the managed config layer) is the only
-     * input at create time. Resolve AUTO from live VRAM and push the concrete
-     * profile into the backend so the allocator levers take effect before the
-     * first generation. A malformed value is ignored rather than failing the
-     * whole engine: low-VRAM tuning is an optimisation, not a correctness gate. */
+    /* Always resolve AUTO (or explicit QZI_MEMORY_PROFILE) from live VRAM and
+     * push the concrete profile into the backend at create time so small GPUs
+     * never silently stay on HIGH when QZI_MEMORY_PROFILE is unset. */
     {
+        qzi_memory_profile requested = QZI_MEMORY_AUTO;
         char value[32];
         if (qzi_getenv("QZI_MEMORY_PROFILE", value, sizeof(value)) == 1) {
-            qzi_memory_profile requested = QZI_MEMORY_AUTO;
             if (!strcmp(value, "high")) requested = QZI_MEMORY_HIGH;
             else if (!strcmp(value, "balanced")) requested = QZI_MEMORY_BALANCED;
             else if (!strcmp(value, "low")) requested = QZI_MEMORY_LOW;
@@ -969,21 +980,21 @@ QZI_API qzi_status qzi_engine_create(const qzi_engine_config *config,
             else if (!strcmp(value, "auto")) requested = QZI_MEMORY_AUTO;
             else if (*value >= '0' && *value <= '4' && value[1] == '\0')
                 requested = (qzi_memory_profile)(*value - '0');
-            if (engine->backend.set_memory_profile) {
-                qzi_health h;
-                int64_t total = -1;
-                memset(&h, 0, sizeof(h));
-                if (engine->backend.health &&
-                    engine->backend.health(engine->context, &h, error, error_cap) == QZI_OK)
-                    total = h.total_vram_mib;
-                qzi_memory_profile concrete =
-                    qzi_resolve_memory_profile(requested, total);
-                engine->backend.set_memory_profile(engine->context, concrete,
-                                                   error, error_cap);
-                engine->memory_profile = concrete;
-            } else {
-                engine->memory_profile = requested;
-            }
+        }
+        if (engine->backend.set_memory_profile) {
+            qzi_health h;
+            int64_t total = -1;
+            memset(&h, 0, sizeof(h));
+            if (engine->backend.health &&
+                engine->backend.health(engine->context, &h, error, error_cap) == QZI_OK)
+                total = h.total_vram_mib;
+            qzi_memory_profile concrete =
+                qzi_resolve_memory_profile(requested, total);
+            engine->backend.set_memory_profile(engine->context, concrete,
+                                               error, error_cap);
+            engine->memory_profile = concrete;
+        } else {
+            engine->memory_profile = requested;
         }
     }
     *out_engine = engine;
@@ -994,6 +1005,7 @@ QZI_API void qzi_engine_destroy(qzi_engine *engine)
 {
     if (!engine) return;
     if (engine->backend.shutdown) engine->backend.shutdown(engine->context);
+    mutex_destroy(&engine->stats_mutex);
     mutex_destroy(&engine->mutex);
     free(engine);
 }
@@ -1009,14 +1021,16 @@ QZI_API qzi_status qzi_engine_health(qzi_engine *engine, qzi_health *out,
         return QZI_ERR_INVALID_ARGUMENT;
     }
     memset(out, 0, sizeof(*out));
+    mutex_lock(&engine->stats_mutex);
     out->resident_model = engine->resident;
     out->busy = engine->busy;
+    out->served = engine->served;
+    out->rejected = engine->rejected;
+    mutex_unlock(&engine->stats_mutex);
     out->queue_depth = 0;
     out->device_id = -1;
     out->free_vram_mib = -1;
     out->total_vram_mib = -1;
-    out->served = engine->served;
-    out->rejected = engine->rejected;
     out->uptime_seconds = qzi_now_seconds() - engine->started;
     out->reference_backend = 0;
     if (engine->backend.health) {
@@ -1112,6 +1126,13 @@ QZI_API qzi_status qzi_engine_unload(qzi_engine *engine,
 
 /* ---- generation -------------------------------------------------------- */
 
+static void stats_inc_rejected(qzi_engine *engine)
+{
+    mutex_lock(&engine->stats_mutex);
+    engine->rejected++;
+    mutex_unlock(&engine->stats_mutex);
+}
+
 /* Two shared lock helpers keep the public entry points free of casts while
  * preserving the single-flight contract (one GPU, one resident model). */
 static int generation_enter(qzi_engine *engine, char *error, size_t error_cap)
@@ -1119,10 +1140,12 @@ static int generation_enter(qzi_engine *engine, char *error, size_t error_cap)
     if (!mutex_try_lock(&engine->mutex)) {
         qzi_set_error(error, error_cap,
                       "a generation owns the device; concurrent generate refused");
-        engine->rejected++;
+        stats_inc_rejected(engine);
         return 0;
     }
+    mutex_lock(&engine->stats_mutex);
     engine->busy = 1;
+    mutex_unlock(&engine->stats_mutex);
     return 1;
 }
 
@@ -1130,6 +1153,7 @@ static qzi_status generation_leave(qzi_engine *engine, qzi_status status,
                                    qzi_image *out_image, qzi_model_kind model,
                                    char *error, size_t error_cap)
 {
+    mutex_lock(&engine->stats_mutex);
     engine->busy = 0;
     if (status == QZI_OK) {
         if (!out_image->data || out_image->size == 0) {
@@ -1145,6 +1169,7 @@ static qzi_status generation_leave(qzi_engine *engine, qzi_status status,
         engine->rejected++;
         if (error[0] == '\0') qzi_set_error(error, error_cap, qzi_status_text(status));
     }
+    mutex_unlock(&engine->stats_mutex);
     mutex_unlock(&engine->mutex);
     return status;
 }
@@ -1165,7 +1190,7 @@ QZI_API qzi_status qzi_generate_qwen21(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_qwen21(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     qzi_normalize_qwen21(request, &normalized);
     if (!generation_enter(engine, error, error_cap)) return QZI_ERR_BUSY;
     status = engine->backend.generate_qwen21(engine->context, &normalized,
@@ -1190,7 +1215,7 @@ QZI_API qzi_status qzi_generate_zimage(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_zimage(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!generation_enter(engine, error, error_cap)) return QZI_ERR_BUSY;
     status = engine->backend.generate_zimage(engine->context, request, callbacks,
                                              out_image, error, error_cap);
@@ -1214,9 +1239,9 @@ QZI_API qzi_status qzi_generate_qwen21_edit(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_qwen21_edit(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!engine->backend.generate_qwen21_edit) {
-        engine->rejected++;
+        stats_inc_rejected(engine);
         qzi_set_error(error, error_cap,
                       "the registered native backend does not implement image editing");
         return QZI_ERR_UNSUPPORTED;
@@ -1246,9 +1271,9 @@ QZI_API qzi_status qzi_generate_zimage_control(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_zimage_control(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!engine->backend.generate_zimage_control) {
-        engine->rejected++;
+        stats_inc_rejected(engine);
         qzi_set_error(error, error_cap,
                       "the registered native backend does not implement Z-Image ControlNet");
         return QZI_ERR_UNSUPPORTED;
@@ -1278,9 +1303,9 @@ QZI_API qzi_status qzi_generate_zimage_inpaint(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_zimage_inpaint(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!engine->backend.generate_zimage_inpaint) {
-        engine->rejected++;
+        stats_inc_rejected(engine);
         qzi_set_error(error, error_cap,
             "the registered native backend does not implement Z-Image inpainting");
         return QZI_ERR_UNSUPPORTED;
@@ -1310,9 +1335,9 @@ QZI_API qzi_status qzi_generate_qwen21_edit_ex(qzi_engine *engine,
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_qwen21_edit_ex(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!engine->backend.generate_qwen21_edit_ex) {
-        engine->rejected++;
+        stats_inc_rejected(engine);
         qzi_set_error(error, error_cap,
             "the registered native backend does not implement advanced image editing");
         return QZI_ERR_UNSUPPORTED;
@@ -1343,9 +1368,9 @@ QZI_API qzi_status qzi_generate_qwen21_identity_ref(
     memset(out_image, 0, sizeof(*out_image));
     error[0] = '\0';
     status = qzi_validate_qwen21_identity_ref(request, error, error_cap);
-    if (status != QZI_OK) { engine->rejected++; return status; }
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
     if (!engine->backend.generate_qwen21_identity_ref) {
-        engine->rejected++;
+        stats_inc_rejected(engine);
         qzi_set_error(error, error_cap,
             "the registered native backend does not implement Qwen-Image 2.1 "
             "identity reference");

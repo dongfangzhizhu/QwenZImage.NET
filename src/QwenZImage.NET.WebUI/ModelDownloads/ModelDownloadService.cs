@@ -375,15 +375,23 @@ public sealed class ModelDownloadService : IDisposable
 
         using HttpResponseMessage response = await OpenAsync(job.Url, offset, etag, token)
                                                        .ConfigureAwait(false);
-        ValidateStatus(response, job.Label);
 
-        // If the server ignored / rejected our Range request, restart cleanly
-        // instead of appending a full body to an existing prefix.
-        if (offset > 0 && (response.StatusCode != HttpStatusCode.PartialContent ||
-                           response.Content.Headers.ContentRange?.From != offset))
+        // If the server returned 416 Range Not Satisfiable (e.g. a stale or
+        // oversized .qzi-part file after an upstream re-upload) or ignored our
+        // Range request, discard the partial state and restart cleanly from 0.
+        bool rangeRejected = offset > 0 && (
+            response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable ||
+            response.StatusCode == HttpStatusCode.OK ||
+            (response.StatusCode == HttpStatusCode.PartialContent &&
+             response.Content.Headers.ContentRange?.From != offset));
+        if (!rangeRejected)
+            ValidateStatus(response, job.Label);
+
+        if (rangeRejected)
         {
             offset = 0;
             response.Dispose();
+            DeletePart(job.TargetPath);
             using HttpResponseMessage fresh = await OpenAsync(job.Url, 0, null, token)
                                                           .ConfigureAwait(false);
             ValidateStatus(fresh, job.Label, "while restarting ");

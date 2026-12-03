@@ -206,9 +206,57 @@ public class ImageEditTests
         Assert.Throws<ArgumentException>(() => QziRasterImage.FromPng([1, 2, 3]));
         Assert.Throws<ArgumentException>(() => QziRasterImage.FromPngBase64("not base64 !!"));
         Assert.Throws<ArgumentException>(() => QziRasterImage.FromPngBase64("data:image/png;broken"));
-        // Palette (color type 3) is deliberately unsupported.
+        // Palette (color type 3) without a PLTE chunk is invalid and must fail.
         byte[] palette = MakePng(1, 1, 3, [0]);
         Assert.Throws<ArgumentException>(() => QziRasterImage.FromPng(palette));
+    }
+
+    [Fact]
+    public void Png_Decoder_Handles_Palette_With_Plte_And_16Bit_Pngs()
+    {
+        // Valid 8-bit palette PNG with 2 palette entries and tRNS alpha.
+        byte[] plte = [10, 20, 30, 200, 100, 50];
+        byte[] trns = [255, 0]; // entry 0 opaque, entry 1 transparent
+        byte[] palPng = MakeCustomPng(2, 1, 8, 3, [0, 1], plte, trns);
+        QziRasterImage palImg = QziRasterImage.FromPng(palPng);
+        // Entry 0 -> (10,20,30); Entry 1 (alpha 0) composites over white -> (255,255,255).
+        Assert.Equal(new byte[] { 10, 255, 20, 255, 30, 255 }, palImg.Planar.ToArray());
+
+        // Valid 16-bit RGB PNG (big-endian high byte is kept).
+        byte[] rgb16 = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC];
+        byte[] png16 = MakeCustomPng(1, 1, 16, 2, rgb16, null, null);
+        QziRasterImage img16 = QziRasterImage.FromPng(png16);
+        Assert.Equal(new byte[] { 0x12, 0x56, 0x9A }, img16.Planar.ToArray());
+    }
+
+    private static byte[] MakeCustomPng(int width, int height, byte bitDepth, byte colorType,
+                                        byte[] pixels, byte[]? plte, byte[]? trns)
+    {
+        int samples = colorType switch { 0 => 1, 2 => 3, 3 => 1, 4 => 2, _ => 4 };
+        int stride = width * samples * (bitDepth == 16 ? 2 : 1);
+        using MemoryStream raw = new();
+        for (int y = 0; y < height; y++)
+        {
+            raw.WriteByte(0);
+            raw.Write(pixels, y * stride, stride);
+        }
+        using MemoryStream zlib = new();
+        using (ZLibStream compressor = new(zlib, CompressionLevel.Optimal, leaveOpen: true))
+            compressor.Write(raw.ToArray());
+
+        using MemoryStream png = new();
+        png.Write(PngSignature);
+        byte[] ihdr = new byte[13];
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), width);
+        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), height);
+        ihdr[8] = bitDepth;
+        ihdr[9] = colorType;
+        WriteChunk(png, "IHDR"u8, ihdr);
+        if (plte is not null) WriteChunk(png, "PLTE"u8, plte);
+        if (trns is not null) WriteChunk(png, "tRNS"u8, trns);
+        WriteChunk(png, "IDAT"u8, zlib.ToArray());
+        WriteChunk(png, "IEND"u8, []);
+        return png.ToArray();
     }
 
     [Fact]

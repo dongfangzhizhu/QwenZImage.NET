@@ -212,7 +212,12 @@ qzen_zimage_pipeline *qzen_zpipe_load(const char *dit_dir,
     }
     if (ok) ok = qzen_zimage_final_layer_load(store, dit, 64, &pipe->final_layer,
                                             error, error_size);
+    qzen_nunchaku_cache_drop();
     qzen_weight_store_free(store);
+    if (!ok) {
+        qzen_zpipe_free(pipe);
+        return NULL;
+    }
     double load_trace_t1 = zpipe_now();
     if (!zpipe_upload_gpu(pipe, error, error_size)) {
         qzen_zpipe_free(pipe);
@@ -223,7 +228,7 @@ qzen_zimage_pipeline *qzen_zpipe_load(const char *dit_dir,
         fprintf(stderr,
                 "load phases: weights (read+dequant) %.2f s, GPU upload %.2f s\n",
                 load_trace_t1 - load_trace_t0, load_trace_t2 - load_trace_t1);
-    if (getenv("ZPIPE_TRACE")) {
+    if (getenv("ZPIPE_TRACE") && pipe->x_embedder.weight && pipe->x_embedder.bias) {
         fprintf(stderr, "post-load x_embedder W[0..2]=%.6f %.6f %.6f bias[0]=%.6f\n",
                 zpipe_bf16_to_f32(pipe->x_embedder.weight[0]),
                 zpipe_bf16_to_f32(pipe->x_embedder.weight[1]),
@@ -231,10 +236,6 @@ qzen_zimage_pipeline *qzen_zpipe_load(const char *dit_dir,
                 pipe->x_embedder.bias[0]);
         fprintf(stderr, "DiT GPU path: %s\n",
                 pipe->gpu ? "enabled" : "disabled (CPU reference)");
-    }
-    if (!ok) {
-        qzen_zpipe_free(pipe);
-        return NULL;
     }
     return pipe;
 }
@@ -275,15 +276,28 @@ int qzen_zpipe_attach_text_ex(qzen_zimage_pipeline *pipe, const char *qwen_dir,
                  qwen_dir);
         tokenizer_path = tokenizer_buf;
     }
+    if (pipe->tokenizer) {
+        qzen_tokenizer_free(pipe->tokenizer);
+        pipe->tokenizer = NULL;
+    }
     pipe->tokenizer = qzen_tokenizer_load(tokenizer_path, error, error_size);
     if (!pipe->tokenizer) return 0;
     pipe->text_config = qzen_ztext_default_config();
     qzen_weight_store *store = qzen_weight_store_open(qwen_dir, error, error_size);
-    if (!store) return 0;
+    if (!store) {
+        qzen_tokenizer_free(pipe->tokenizer);
+        pipe->tokenizer = NULL;
+        return 0;
+    }
     pipe->text_model = qzen_ztext_model_load(store, &pipe->text_config, NULL,
                                            error, error_size);
     qzen_weight_store_free(store);
-    return pipe->text_model != NULL;
+    if (!pipe->text_model) {
+        qzen_tokenizer_free(pipe->tokenizer);
+        pipe->tokenizer = NULL;
+        return 0;
+    }
+    return 1;
 }
 
 int qzen_zpipe_attach_text(qzen_zimage_pipeline *pipe, const char *qwen_dir,
@@ -1301,11 +1315,11 @@ int qzen_zpipe_dit_forward(const qzen_zimage_pipeline *pipe, const float *latent
     return ok;
 }
 
-int qzen_zpipe_denoise(const qzen_zimage_pipeline *pipe, const float *cap_feats,
-                     uint32_t cap_len, float *latents, uint32_t latent_h,
-                     uint32_t latent_w,
-                     void (*progress)(uint32_t step, uint32_t steps),
-                     char *error, size_t error_size) {
+int qzen_zpipe_denoise_ex(const qzen_zimage_pipeline *pipe, const float *cap_feats,
+                          uint32_t cap_len, float *latents, uint32_t latent_h,
+                          uint32_t latent_w,
+                          int (*progress)(uint32_t step, uint32_t steps, void *opaque),
+                          void *opaque, char *error, size_t error_size) {
     uint32_t steps = pipe->config.steps;
     float *sigmas = malloc((steps + 1) * sizeof(float));
     float *velocity = malloc((size_t)16 * latent_h * latent_w * sizeof(float));
@@ -1328,24 +1342,40 @@ int qzen_zpipe_denoise(const qzen_zimage_pipeline *pipe, const float *cap_feats,
         for (size_t index = 0; index < count; index++) {
             latents[index] -= delta * velocity[index];
         }
-        if (progress) progress(step + 1, steps);
+        if (progress && progress(step + 1, steps, opaque)) {
+            free(sigmas); free(velocity);
+            zpipe_fail(error, error_size, "cancelled");
+            return 0;
+        }
     }
     free(sigmas); free(velocity);
     return 1;
 }
 
-/* Same Euler schedule as qzen_zpipe_denoise(), but every step first recomputes
- * the ControlNet skips from the CURRENT noisy latents (WanGP recomputes the
- * control context once and the skips per step, because adaLN and x_init depend
- * on tau and x_t). Plain t2i stays on qzen_zpipe_denoise() and never pays for
- * hint computation. */
-int qzen_zpipe_denoise_control(const qzen_zimage_pipeline *pipe,
+static int zpipe_legacy_progress_bridge(uint32_t step, uint32_t steps, void *opaque) {
+    void (*fn)(uint32_t, uint32_t) = (void (*)(uint32_t, uint32_t))opaque;
+    if (fn) fn(step, steps);
+    return 0;
+}
+
+int qzen_zpipe_denoise(const qzen_zimage_pipeline *pipe, const float *cap_feats,
+                     uint32_t cap_len, float *latents, uint32_t latent_h,
+                     uint32_t latent_w,
+                     void (*progress)(uint32_t step, uint32_t steps),
+                     char *error, size_t error_size) {
+    return qzen_zpipe_denoise_ex(pipe, cap_feats, cap_len, latents, latent_h,
+                                 latent_w,
+                                 progress ? zpipe_legacy_progress_bridge : NULL,
+                                 (void *)progress, error, error_size);
+}
+
+int qzen_zpipe_denoise_control_ex(const qzen_zimage_pipeline *pipe,
                      qzen_zimage_control *control,
                      const float *control_context, float context_scale,
                      const float *cap_feats, uint32_t cap_len,
                      float *latents, uint32_t latent_h, uint32_t latent_w,
-                     void (*progress)(uint32_t step, uint32_t steps),
-                     char *error, size_t error_size) {
+                     int (*progress)(uint32_t step, uint32_t steps, void *opaque),
+                     void *opaque, char *error, size_t error_size) {
     if (!pipe || !control || !control_context || !isfinite(context_scale)) {
         zpipe_fail(error, error_size, "invalid ControlNet denoise request");
         return 0;
@@ -1387,7 +1417,10 @@ int qzen_zpipe_denoise_control(const qzen_zimage_pipeline *pipe,
         const size_t count = (size_t)16 * latent_h * latent_w;
         for (size_t index = 0; index < count; index++)
             latents[index] -= delta * velocity[index];
-        if (progress) progress(step + 1, steps);
+        if (progress && progress(step + 1, steps, opaque)) {
+            zpipe_fail(error, error_size, "cancelled");
+            goto fail;
+        }
     }
     free(sigmas); free(velocity);
     return 1;
@@ -1395,6 +1428,20 @@ int qzen_zpipe_denoise_control(const qzen_zimage_pipeline *pipe,
 fail:
     free(sigmas); free(velocity);
     return 0;
+}
+
+int qzen_zpipe_denoise_control(const qzen_zimage_pipeline *pipe,
+                     qzen_zimage_control *control,
+                     const float *control_context, float context_scale,
+                     const float *cap_feats, uint32_t cap_len,
+                     float *latents, uint32_t latent_h, uint32_t latent_w,
+                     void (*progress)(uint32_t step, uint32_t steps),
+                     char *error, size_t error_size) {
+    return qzen_zpipe_denoise_control_ex(pipe, control, control_context,
+                                         context_scale, cap_feats, cap_len,
+                                         latents, latent_h, latent_w,
+                                         progress ? zpipe_legacy_progress_bridge : NULL,
+                                         (void *)progress, error, error_size);
 }
 /* --- PNG (8-bit RGB, stored deflate) ------------------------------------------ */
 

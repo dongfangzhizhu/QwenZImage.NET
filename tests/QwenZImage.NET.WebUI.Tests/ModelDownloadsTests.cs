@@ -473,6 +473,29 @@ public class ModelDownloadsTests : IDisposable
         Assert.Equal(offsetsAtPause, handler.Offsets.Count);
     }
 
+    [Fact]
+    public async Task Http_416_Range_Not_Satisfiable_Discards_Stale_Part_And_Restarts_Cleanly()
+    {
+        byte[] payload = Enumerable.Range(0, 4096).Select(i => (byte)(i & 0xFF)).ToArray();
+        string target = Path.Combine(_dir, "model416.safetensors");
+        string part = target + ModelDownloadService.PartSuffix;
+        // Pre-populate a stale partial file larger than the server's current payload.
+        File.WriteAllBytes(part, new byte[payload.Length + 1024]);
+
+        var handler = new RangeHandler(payload);
+        using HttpClient http = new(handler);
+        using ModelDownloadService service = new(http);
+
+        service.Enqueue([Job(payload, target)]);
+
+        await WaitForStatus(service, "done");
+        ModelDownloadState done = service.Snapshot()["test.file"];
+        Assert.Equal(payload.Length, done.Bytes);
+        Assert.Equal(payload, File.ReadAllBytes(target));
+        Assert.Equal([payload.Length + 1024L, 0L], handler.Offsets);
+        Assert.False(File.Exists(part));
+    }
+
     // ------------------------------------------------------------- fakes
 
     /// <summary>In-process HTTP server with real Range / Content-Range / ETag semantics.</summary>
@@ -496,6 +519,13 @@ public class ModelDownloadsTests : IDisposable
                 ? values.FirstOrDefault() : null);
 
             bool partial = !IgnoreRange && from is > 0;
+            if (partial && from!.Value >= _data.Length)
+            {
+                HttpResponseMessage err = new(HttpStatusCode.RequestedRangeNotSatisfiable);
+                err.Content = new ByteArrayContent([]);
+                err.Content.Headers.ContentRange = new ContentRangeHeaderValue(_data.Length);
+                return Task.FromResult(err);
+            }
             long start = partial ? from!.Value : 0;
             int count = (int)(_data.Length - start);
             if (TruncateResume && partial) count = Math.Max(0, count - 3);

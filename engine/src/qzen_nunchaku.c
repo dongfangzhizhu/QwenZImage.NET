@@ -501,15 +501,22 @@ static int pack_full(const qzen_weight_store *store, const char *base,
     uint32_t table[WORDS_PER_TILE];
     code_destination_table(in, table);
     const size_t row_bytes = in / 2u;
-    for (uint32_t n_tile = 0; n_tile < n_tiles; n_tile++) {
-        for (uint32_t k_tile = 0; k_tile < k_tiles; k_tile++) {
-            const uint8_t *src =
-                codes_in + (size_t)(n_tile * k_tiles + k_tile) *
-                               (WORDS_PER_TILE * 4u);
-            uint8_t *dst = codes_out + (size_t)n_tile * MEM_N * row_bytes +
-                           (size_t)k_tile * 32u;
-            for (uint32_t word = 0; word < WORDS_PER_TILE; word++) {
-                memcpy(dst + table[word], src + word * 4u, 4);
+    {
+        int64_t n_tile_i;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+        for (n_tile_i = 0; n_tile_i < (int64_t)n_tiles; n_tile_i++) {
+            uint32_t n_tile = (uint32_t)n_tile_i;
+            for (uint32_t k_tile = 0; k_tile < k_tiles; k_tile++) {
+                const uint8_t *src =
+                    codes_in + (size_t)(n_tile * k_tiles + k_tile) *
+                                   (WORDS_PER_TILE * 4u);
+                uint8_t *dst = codes_out + (size_t)n_tile * MEM_N * row_bytes +
+                               (size_t)k_tile * 32u;
+                for (uint32_t word = 0; word < WORDS_PER_TILE; word++) {
+                    memcpy(dst + table[word], src + word * 4u, 4);
+                }
             }
         }
     }
@@ -664,6 +671,11 @@ static void pack_cache_drop(void) {
     pack_cache.out = 0;
     pack_cache.in = 0;
     pack_cache.live = 0;
+}
+
+void qzen_nunchaku_cache_drop(void) {
+    cache_drop();
+    pack_cache_drop();
 }
 
 int qzen_nunchaku_load_packed_rows(const qzen_weight_store *store, const char *base,

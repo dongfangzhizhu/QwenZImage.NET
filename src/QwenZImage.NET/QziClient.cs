@@ -307,10 +307,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
     /// minutes). The references are identity conditions, NOT an img2img origin,
     /// so the face stays locked while clothing / pose / angle change freely.
     /// Requires a native library implementing the fifth additive ABI v1
-    /// increment; see <see cref="SupportsIdentityReference"/>. Note the bundled
-    /// CUDA engine currently reports UNSUPPORTED here (condition-prefix DiT
-    /// injection is the next engine milestone) while the deterministic
-    /// reference backend exercises the complete data path.
+    /// increment; see <see cref="SupportsIdentityReference"/>.
     /// </summary>
     public GenerationResult GenerateQwen21IdentityRef(Qwen21IdentityRefOptions options,
                                            IProgress<GenerationProgress>? progress = null,
@@ -754,7 +751,10 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                     ReferenceHeights = heightsPtr,
                     ReferenceCount = (uint)count,
                     IdentityRefWeight = options.EffectiveIdentityRefWeight,
-                    ReferenceEncodeMaxSide = options.EffectiveReferenceEncodeMaxSide,
+                    // Pass 0 when caller did not specify an explicit cap so the
+                    // native backend can apply the active memory profile's cap
+                    // (e.g. 512 on LOW / 384 on LOWEST / 768 on HIGH/BALANCED).
+                    ReferenceEncodeMaxSide = options.ReferenceEncodeMaxSide ?? 0u,
                     Flags = options.Flags
                 };
                 // The native call is synchronous, so every GCHandle and all

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(QwenZImageNative VERSION 0.1.0 LANGUAGES C
+project(QwenZImageNative VERSION 0.4.0 LANGUAGES C
         DESCRIPTION "QwenZImage.NET native backend (qzi C ABI)")
 
 set(CMAKE_C_STANDARD 11)
