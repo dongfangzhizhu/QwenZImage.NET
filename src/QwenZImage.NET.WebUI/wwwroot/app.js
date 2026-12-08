@@ -5,6 +5,291 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+
+/* -------------------------------------------------------------- i18n */
+// Same lightweight pattern as LongCatNative: data-i18n attributes + I18N
+// dictionary + detectLanguage() + #btnLang. URL ?lang= has top priority.
+const I18N = {
+  en: {},
+  zh: {
+  "Manual test console · Qwen-Image 2.1 / Z-Image": "手动测试控制台 · Qwen-Image 2.1 / Z-Image",
+  "Reference backend — not real inference.": "参考后端 —— 并非真实推理。",
+  "The loaded native library is the deterministic test implementation: it emits pseudo-random pixels (noise). Steps / seed / guidance only drive the progress bar — no model is loaded and no diffusion happens.": "当前加载的原生库是确定性测试实现：输出伪随机像素（噪声）。步数 / 种子 / 引导系数只影响进度条 —— 不会加载模型，也没有扩散过程。",
+  "To get real images you must do two things:": "要生成真实图像，需要完成两件事：",
+  "Easiest:": "最简单的方法：",
+  "Real weights required:": "需要真实权重：",
+  "Manual download — exact addresses, resumable commands & config changes": "手动下载 —— 精确地址、可续传命令与配置修改",
+  "Restart the WebUI afterwards": "之后重启 WebUI",
+  "Request": "请求",
+  "Model": "模型",
+  "Model weights ↓": "模型权重 ↓",
+  "Model weights": "模型权重",
+  "Unload model": "卸载模型",
+  "VRAM: auto": "显存：自动",
+  "VRAM: high": "显存：高",
+  "VRAM: balanced": "显存：均衡",
+  "VRAM: low": "显存：低",
+  "VRAM: lowest": "显存：最低",
+  "Low-VRAM memory profile (WanGP mmgp-style budget)": "低显存模式（WanGP mmgp 风格预算）",
+  "Preset": "预设",
+  "optional": "可选",
+  "Custom": "自定义",
+  "Prompt": "提示词",
+  "A quiet mountain lake at dawn, soft light, highly detailed": "黎明时宁静的山间湖泊，柔和光线，细节丰富",
+  "Negative prompt": "反向提示词",
+  "base tier only": "仅 base 层级",
+  "blurry, low quality": "模糊，低质量",
+  "Width": "宽度",
+  "multiple of 32": "32 的倍数",
+  "Height": "高度",
+  "Seed": "种子",
+  "Random seed": "随机种子",
+  "Tier": "层级",
+  "turbo (8 steps)": "turbo（8 步）",
+  "base": "base",
+  "Steps": "步数",
+  "Guidance": "引导系数",
+  "LoRA": "LoRA",
+  "bare file name · turbo & base": "纯文件名 · turbo 与 base",
+  "LoRA scale": "LoRA 强度",
+  "Image edit": "图像编辑",
+  "Inpaint · brush mask": "局部重绘 · 笔刷蒙版",
+  "Reference image": "参考图",
+  "PNG / JPEG / WebP · required": "PNG / JPEG / WebP · 必需",
+  "Upload an image to start editing. The engine cover-fits it to the output canvas (same crop is applied to the mask).": "上传一张图片开始编辑。引擎会按覆盖方式适配输出画布（蒙版使用相同裁剪）。",
+  "Upload a control image in the": "在下方",
+  "section below, then paint": "区域上传控制图，然后在蒙版画布上",
+  "on the mask canvas where pixels should be regenerated (black / untouched = keep). Both the control image and a painted mask are required.": "涂抹需要重新生成的区域（黑色 / 未触碰 = 保留）。控制图和蒙版都必填。",
+  "Paint": "涂抹",
+  "Erase (keep)": "擦除（保留）",
+  "Brush": "笔刷",
+  "Brush size": "笔刷大小",
+  "Clear mask": "清除蒙版",
+  "Paint all white": "全部涂白",
+  "Remove image": "移除图片",
+  "Denoising strength": "去噪强度",
+  "Masking strength": "蒙版强度",
+  "where the image should be regenerated. Untouched pixels follow the reference trajectory. With no mask the whole image is edited at the denoising strength.": "涂抹需要重新生成的位置。未触碰像素遵循参考轨迹。没有蒙版时，整张图按去噪强度编辑。",
+  "= repaint, ": " = 重绘，",
+  "= keep. This is the single-channel mask sent as ": " = 保留。这是作为 ",
+  "; it must be painted before queueing an inpaint job.": " 发送的单通道蒙版；提交局部重绘任务前必须涂抹。",
+  "Advanced edit": "高级编辑",
+  "outpainting / LanPaint / RGBA": "外扩 / LanPaint / RGBA",
+  "Unavailable:": "不可用：",
+  "the loaded native library does not export": "当前加载的原生库未导出",
+  "Ordinary image editing still works.": "普通图像编辑仍可用。",
+  "Margins": "边距",
+  "enlarge the output canvas": "扩大输出画布",
+  "(width / height stay the final size); the reference is fitted into the remaining inner rectangle. Every margin must be a multiple of 32 px and leave at least a 32×32 source. LanPaint needs a painted mask and cannot be combined with margins.": "（宽 / 高仍是最终尺寸）；参考图会被适配到剩余内部矩形。每个边距必须是 32 px 的倍数，并至少保留 32×32 的源区域。LanPaint 需要涂抹蒙版，不能与边距同时使用。",
+  "Top margin": "上边距",
+  "Bottom margin": "下边距",
+  "Left margin": "左边距",
+  "Right margin": "右边距",
+  "px · step 32": "px · 步长 32",
+  "Model mode": "模型模式",
+  "Masked denoising": "蒙版去噪",
+  "Output channels": "输出通道",
+  "RGB (default)": "RGB（默认）",
+  "RGBA · generated alpha": "RGBA · 生成 alpha",
+  "Identity references": "身份参考",
+  "Wan2GP image_refs": "Wan2GP image_refs",
+  "Upload 1–10 photos of the same person. The engine starts from noise and uses these as identity conditions, so wardrobe / pose / viewpoint can change freely. For scripted callers the API also accepts local PNG paths in": "上传同一人的 1–10 张照片。引擎从噪声开始，并将其作为身份条件，因此服装 / 姿势 / 视角可以自由变化。脚本调用方也可通过",
+  "No identity references yet. Upload at least one photo.": "尚无身份参考图。请至少上传一张照片。",
+  "Loaded:": "已加载：",
+  "Lower encode cap reduces VAE memory for large reference photos; the visible output resolution is unchanged.": "降低编码上限可减少大参考图的 VAE 显存占用；可见输出分辨率不变。",
+  "Checkpoint": "检查点",
+  "ControlNet Union": "ControlNet Union",
+  "Guide preprocessing": "引导图预处理",
+  "Control type": "控制类型",
+  "auto (follow control type)": "自动（跟随控制类型）",
+  "canny": "canny",
+  "scribble": "涂鸦",
+  "pose": "姿态",
+  "depth": "深度",
+  "Range": "范围",
+  "Identity weight": "身份权重",
+  "Reference encode cap": "参考图编码上限",
+  "Auto": "自动",
+  "Clear": "清除",
+  "Queue generation": "提交生成",
+  "Status": "状态",
+  "Progress": "进度",
+  "SSE connecting…": "SSE 连接中…",
+  "checking…": "检测中…",
+  "loading…": "加载中…",
+  "Jobs": "任务",
+  "Jobs run strictly one at a time on the native engine. This console uses no Go process, no HTTP hop to a sidecar — only the C ABI via .NET.": "原生引擎严格一次只运行一个任务。本控制台不使用 Go 进程，也不通过 HTTP 转发给 sidecar —— 仅通过 .NET 调用 C ABI。",
+  "No jobs yet. Submit a request on the left.": "尚无任务。请在左侧提交请求。",
+  "Output": "输出",
+  "Outputs": "输出",
+  "No outputs yet.": "尚无输出。",
+  "Open original": "打开原图",
+  "Copy all": "全部复制",
+  "Download everything": "全部下载",
+  "Download required": "下载必需项",
+  "Refresh": "刷新",
+  "Pause": "暂停",
+  "Resume": "继续",
+  "Close ✕": "关闭 ✕",
+  "Select all": "全选",
+  "Copy JSON": "复制 JSON",
+  "Preview merged JSON": "预览合并后的 JSON",
+  "Configuration file — preview / apply": "配置文件 —— 预览 / 应用",
+  "Apply to config file": "应用到配置文件",
+  "Click “Preview merged JSON” to see the exact file that would be written.": "点击“预览合并后的 JSON”查看将要写入的确切文件。",
+  "Click “Load guide” to fetch the Markdown manual.": "点击“加载指引”获取 Markdown 手册。",
+  "Load guide": "加载指引",
+  "Download .md": "下载 .md",
+  "Manual test console": "手动测试控制台",
+  "Generation request": "生成请求",
+  "Paint the areas to regenerate": "涂抹需要重新生成的区域",
+  "Output gallery": "输出图库",
+  "Model downloads": "模型下载",
+  "Preferred weight variant": "首选权重变体",
+  "Restore the most recently deleted files": "恢复最近删除的文件",
+  "Please enter a prompt.": "请输入提示词。",
+  "Upload a reference image before queueing an edit.": "提交编辑任务前请上传参考图。",
+  "Upload a control image before queueing a ControlNet / inpaint job.": "提交 ControlNet / 局部重绘任务前请上传控制图。",
+  "Paint a mask (white = repaint) before queueing an inpaint job.": "提交局部重绘任务前请涂抹蒙版（白色 = 重绘）。",
+  "Upload at least one identity reference before queueing the job.": "提交任务前请至少上传一张身份参考图。",
+  "At most 10 identity references are allowed. Remove one first.": "最多允许 10 张身份参考图，请先移除一张。",
+  "Control guide preprocessing is still running — please wait a moment.": "控制图引导预处理仍在进行 —— 请稍候。",
+  "Load the guide first.": "请先加载指引。",
+  "Manual download guide loaded.": "手动下载指引已加载。",
+  "Nothing to restore in this session.": "本次会话中没有可恢复的内容。",
+  "Select at least one output first.": "请先选择至少一个输出。",
+  "Unknown error": "未知错误",
+  "unknown error": "未知错误",
+  "engine backend": "引擎后端",
+  "reference backend (noise)": "参考后端（噪声）",
+  "● engine unavailable": "● 引擎不可用",
+  "● server unreachable": "● 服务器不可达",
+  "● /api/models unavailable": "● /api/models 不可用",
+  "● paused": "● 已暂停",
+  " · paused": " · 已暂停",
+  "Auto (memory profile)": "自动（内存配置）",
+  "Restart the WebUI to apply.": "重启 WebUI 后生效。",
+  "Depth Anything V2 ONNX model found": "已找到 Depth Anything V2 ONNX 模型",
+  "Uses the built-in deterministic relative-depth proxy (no ONNX model configured)": "使用内置确定性相对深度代理（未配置 ONNX 模型）",
+  "WanGP YOLOX-L + DWPose ONNX assets found": "已找到 WanGP YOLOX-L + DWPose ONNX 资源",
+  "Requires QZI_PREPROCESS_DIR with pose/yolox_l.onnx and pose/dw-ll_ucoco_384.onnx": "需要 QZI_PREPROCESS_DIR，其中包含 pose/yolox_l.onnx 和 pose/dw-ll_ucoco_384.onnx",
+  "Z-Image Union 2.x inpaint: control image + brush mask": "Z-Image Union 2.x 局部重绘：控制图 + 笔刷蒙版",
+  "Identity conditions from 1-10 reference images (Wan2GP image_refs)": "来自 1–10 张参考图的身份条件（Wan2GP image_refs）",
+  "Unavailable: the loaded native library has no Z-Image inpaint export": "不可用：当前加载的原生库没有 Z-Image 局部重绘导出",
+  "Unavailable: the loaded native library has no identity-reference export": "不可用：当前加载的原生库没有身份参考导出",
+  "Reference / mask / control image payload is too large (60 MiB limit). Use a smaller image.": "参考图 / 蒙版 / 控制图数据过大（限制 60 MiB），请使用更小的图片。",
+  "Discard all .qzi-part / .qzi-etag temporary files? Completed weights are untouched.": "是否丢弃所有 .qzi-part / .qzi-etag 临时文件？已完成的权重不受影响。",
+  "Qwen-Image 2.1": "Qwen-Image 2.1",
+  "Qwen-Image 2.1 · image edit": "Qwen-Image 2.1 · 图像编辑",
+  "Qwen-Image 2.1 · identity refs": "Qwen-Image 2.1 · 身份参考",
+  "Z-Image": "Z-Image",
+  "Z-Image · ControlNet Union": "Z-Image · ControlNet Union",
+  "Z-Image · Inpaint (Union 2.x)": "Z-Image · 局部重绘（Union 2.x）",
+  "int8 / quanto (recommended, smaller)": "int8 / quanto（推荐，体积更小）",
+  "bf16 (full precision, larger)": "bf16（全精度，体积更大）",
+  "default (single-variant assets)": "默认（单变体资源）",
+  "canny edges (WanGP \"EV\")": "canny 边缘（WanGP \"EV\"）",
+  "scribble (WanGP \"S\")": "涂鸦（WanGP \"S\"）",
+  "gray (WanGP \"C\")": "灰度（WanGP \"C\"）",
+  "depth (WanGP \"DV\")": "深度（WanGP \"DV\"）",
+  "pose / DWPose (WanGP \"PV\")": "姿态 / DWPose（WanGP \"PV\"）",
+  "raw (keep pixels, WanGP \"V\")": "原始（保留像素，WanGP \"V\"）",
+  "1024 px": "1024 px",
+  "32 px": "32 px",
+  "0 (engine default 0.65)": "0（引擎默认 0.65）",
+  "manual guide": "手动指引",
+  "merged config JSON": "合并后的配置 JSON",
+  "resumable curl command": "可续传的 curl 命令",
+  "download URL": "下载地址",
+  "target path": "目标路径",
+  "ControlNet Union · guide preprocessing": "ControlNet Union · 引导图预处理",
+  "Re-run preprocessing": "重新预处理",
+  "Reset partials": "重置未完成项",
+  "Undo delete": "撤销删除",
+  "Delete": "删除",
+  "ID": "ID",
+  "Gray": "灰度",
+  "Manual download — exact addresses, resumable commands &amp; config changes": "手动下载 —— 精确地址、可续传命令与配置修改",
+  "bare file name · turbo &amp; base": "纯文件名 · turbo 与 base",
+  "canny edges (WanGP &quot;EV&quot;)": "canny 边缘（WanGP \"EV\"）",
+  "gray (WanGP &quot;C&quot;)": "灰度（WanGP \"C\"）"
+}
+};
+const TRANSLATIONS = Object.entries(I18N.zh).sort((a, b) => b[0].length - a[0].length);
+
+function detectLanguage() {
+  const requested = new URLSearchParams(location.search).get('lang');
+  if (requested === 'zh' || requested === 'en') return requested;
+  try {
+    const saved = localStorage.getItem('qzi_lang');
+    if (saved === 'en' || saved === 'zh') return saved;
+  } catch {}
+  const sysLang = (navigator.languages && navigator.languages[0]) || navigator.language || '';
+  return /^zh\b/i.test(sysLang) ? 'zh' : 'en';
+}
+
+let lang = detectLanguage();
+function L(value) {
+  if (lang === 'en' || typeof value !== 'string') return value;
+  let out = value;
+  for (const [en, zh] of TRANSLATIONS) {
+    if (out.includes(en)) out = out.split(en).join(zh);
+  }
+  return out;
+}
+
+function applyLanguage() {
+  document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+  $('btnLang').textContent = lang === 'zh' ? 'EN' : '中文';
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    if (key) el.textContent = L(key);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
+    const key = el.getAttribute('data-i18n-placeholder');
+    if (key) el.placeholder = L(key);
+  });
+  document.querySelectorAll('[data-i18n-title]').forEach(el => {
+    const key = el.getAttribute('data-i18n-title');
+    if (key) el.title = L(key);
+  });
+  if (state.presets.length) renderPresets();
+  if (state.jobs.size) renderJobs();
+  if (state.outputs.length) renderGallery();
+  if (state.models) renderModels();
+  if (state.identityRefs.length) renderIdentityRefs();
+  translateTextNodes(document.body);
+}
+
+function translateTextNodes(root) {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+      const parent = node.parentElement;
+      if (parent && (parent.closest('script') || parent.closest('style'))) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const changes = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    const next = L(node.nodeValue);
+    if (next !== node.nodeValue) changes.push([node, next]);
+  }
+  for (const [node, next] of changes) node.nodeValue = next;
+}
+
+function installI18nObserver() {
+  const observer = new MutationObserver(() => translateTextNodes(document.body));
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+}
+
+function toggleLanguage() {
+  lang = lang === 'zh' ? 'en' : 'zh';
+  try { localStorage.setItem('qzi_lang', lang); } catch {}
+  applyLanguage();
+}
+
 const state = {
   presets: [],
   jobs: new Map(),
@@ -1351,6 +1636,8 @@ async function modelsPollLoop() {
 // ------------------------------------------------------------------- wiring
 
 function wire() {
+  applyLanguage();
+  $("btnLang").addEventListener("click", toggleLanguage);
   $("model").addEventListener("change", switchModel);
   $("preset").addEventListener("change", applyPreset);
   ["width", "height", "seed", "steps", "guidance", "lora", "lora-scale", "checkpoint"].forEach((id) => {

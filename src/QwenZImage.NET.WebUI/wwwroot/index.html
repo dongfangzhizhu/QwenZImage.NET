@@ -12,32 +12,33 @@
     <span class="logo">QZI</span>
     <div>
       <h1>QwenZImage.NET</h1>
-      <p class="subtitle">Manual test console · Qwen-Image 2.1 / Z-Image</p>
+      <p class="subtitle" data-i18n="Manual test console · Qwen-Image 2.1 / Z-Image">Manual test console · Qwen-Image 2.1 / Z-Image</p>
     </div>
   </div>
   <div class="topbar-actions">
-    <span id="health-pill" class="pill pill-wait">checking…</span>
+    <span id="health-pill" class="pill pill-wait" data-i18n="checking…">checking…</span>
     <!-- Sixth additive ABI v1 increment: low-VRAM memory profile. Hidden until
          /api/health reports supports_low_vram; changing it is a cheap control-
          plane call, no job / model reload. -->
-    <select id="memory-profile" class="mem-profile" hidden title="Low-VRAM memory profile (WanGP mmgp-style budget)">
-      <option value="auto">VRAM: auto</option>
-      <option value="high">VRAM: high</option>
-      <option value="balanced">VRAM: balanced</option>
-      <option value="low">VRAM: low</option>
-      <option value="lowest">VRAM: lowest</option>
+    <select id="memory-profile" class="mem-profile" hidden title="Low-VRAM memory profile (WanGP mmgp-style budget)" data-i18n-title="Low-VRAM memory profile (WanGP mmgp-style budget)">
+      <option value="auto" data-i18n="VRAM: auto">VRAM: auto</option>
+      <option value="high" data-i18n="VRAM: high">VRAM: high</option>
+      <option value="balanced" data-i18n="VRAM: balanced">VRAM: balanced</option>
+      <option value="low" data-i18n="VRAM: low">VRAM: low</option>
+      <option value="lowest" data-i18n="VRAM: lowest">VRAM: lowest</option>
     </select>
-    <a class="btn btn-ghost btn-sm" href="#models-panel">Model weights ↓</a>
-    <button id="unload-btn" class="btn btn-ghost" type="button">Unload model</button>
+    <button id="btnLang" class="btn btn-ghost btn-sm" type="button" title="Switch Language / 切换语言">中文</button>
+    <a class="btn btn-ghost btn-sm" href="#models-panel" data-i18n="Model weights ↓">Model weights ↓</a>
+    <button id="unload-btn" class="btn btn-ghost" type="button" data-i18n="Unload model">Unload model</button>
   </div>
 </header>
 
 <div id="backend-banner" class="banner" hidden>
-  <strong>Reference backend — not real inference.</strong>
+  <strong data-i18n="Reference backend — not real inference.">Reference backend — not real inference.</strong>
   The loaded native library is the deterministic test implementation: it emits
   pseudo-random pixels (noise). Steps / seed / guidance only drive the progress
   bar — no model is loaded and no diffusion happens.
-  <strong>To get real images you must do two things:</strong>
+  <strong data-i18n="To get real images you must do two things:">To get real images you must do two things:</strong>
   (1) build the CUDA engine with <code>scripts\build-native-cuda.bat</code> /
   <code>scripts/build-native-cuda.sh</code>, and (2) <em>select</em> that build —
   building alone is not enough, because the app loads the bundled reference
@@ -45,22 +46,22 @@
   <code>QZI_NATIVE_LIBRARY=&lt;repo&gt;/artifacts/native/Windows-AMD64-cuda/QwenZImageNative.dll</code>
   (Linux: <code>Linux-x86_64-cuda/libQwenZImageNative.so</code>) and point
   <code>QwenZImage.config.json</code> at your model packs.
-  <strong>Easiest:</strong> run <code>scripts/start-webui-cuda.ps1</code> /
+  <strong data-i18n="Easiest:">Easiest:</strong> run <code>scripts/start-webui-cuda.ps1</code> /
   <code>scripts/start-webui-cuda.sh</code> — it selects the CUDA build and
   refuses to serve generation jobs if the noise backend is still loaded. See
   <a href="https://github.com/dongfangzhizhu/QwenZImage.NET" target="_blank" rel="noopener">docs/WEBUI.md</a>.
 </div>
 
 <main class="layout">
-  <section class="panel form-panel" aria-label="Generation request">
-    <h2>Request</h2>
+  <section class="panel form-panel" aria-label="Generation request" data-i18n-aria-label="Generation request">
+    <h2 data-i18n="Request">Request</h2>
 
     <div class="field">
-      <label for="model">Model</label>
+      <label for="model" data-i18n="Model">Model</label>
       <select id="model">
-        <option value="qwen21">Qwen-Image 2.1</option>
-        <option value="qwen21-edit">Qwen-Image 2.1 · image edit</option>
-        <option value="qwen21-identity">Qwen-Image 2.1 · identity refs</option>
+        <option value="qwen21" data-i18n="Qwen-Image 2.1">Qwen-Image 2.1</option>
+        <option value="qwen21-edit" data-i18n="Qwen-Image 2.1 · image edit">Qwen-Image 2.1 · image edit</option>
+        <option value="qwen21-identity" data-i18n="Qwen-Image 2.1 · identity refs">Qwen-Image 2.1 · identity refs</option>
         <option value="zimage">Z-Image</option>
         <option value="zimage-control">Z-Image · ControlNet Union</option>
         <option value="zimage-inpaint">Z-Image · Inpaint (Union 2.x)</option>
@@ -68,43 +69,43 @@
     </div>
 
     <div class="field">
-      <label for="preset">Preset <span class="hint">optional</span></label>
-      <select id="preset"><option value="">Custom</option></select>
+      <label for="preset">Preset <span class="hint" data-i18n="optional">optional</span></label>
+      <select id="preset"><option value="" data-i18n="Custom">Custom</option></select>
     </div>
 
     <div class="field">
-      <label for="prompt">Prompt</label>
-      <textarea id="prompt" rows="4" placeholder="A quiet mountain lake at dawn, soft light, highly detailed"></textarea>
+      <label for="prompt" data-i18n="Prompt">Prompt</label>
+      <textarea id="prompt" rows="4" placeholder="A quiet mountain lake at dawn, soft light, highly detailed" data-i18n-placeholder="A quiet mountain lake at dawn, soft light, highly detailed"></textarea>
     </div>
 
     <div class="field" data-only="qwen21">
       <label for="negative">Negative prompt <span class="hint">base tier only</span></label>
-      <textarea id="negative" rows="2" placeholder="blurry, low quality"></textarea>
+      <textarea id="negative" rows="2" placeholder="blurry, low quality" data-i18n-placeholder="blurry, low quality"></textarea>
     </div>
 
     <div class="grid-2">
       <div class="field">
-        <label for="width">Width <span class="hint" id="width-hint">multiple of 32</span></label>
+        <label for="width">Width <span class="hint" id="width-hint" data-i18n="multiple of 32">multiple of 32</span></label>
         <input id="width" type="number" min="32" max="2048" step="32" value="1024">
       </div>
       <div class="field">
-        <label for="height">Height <span class="hint" id="height-hint">multiple of 32</span></label>
+        <label for="height">Height <span class="hint" id="height-hint" data-i18n="multiple of 32">multiple of 32</span></label>
         <input id="height" type="number" min="32" max="2048" step="32" value="1024">
       </div>
     </div>
 
     <div class="grid-2">
       <div class="field">
-        <label for="seed">Seed</label>
+        <label for="seed" data-i18n="Seed">Seed</label>
         <div class="input-row">
           <input id="seed" type="number" min="0" value="42">
-          <button id="seed-dice" class="btn btn-ghost btn-icon" type="button" title="Random seed">🎲</button>
+          <button id="seed-dice" class="btn btn-ghost btn-icon" type="button" title="Random seed" data-i18n-title="Random seed">🎲</button>
         </div>
       </div>
       <div class="field" data-only="qwen21">
-        <label for="tier">Tier</label>
+        <label for="tier" data-i18n="Tier">Tier</label>
         <select id="tier">
-          <option value="turbo">turbo (8 steps)</option>
+          <option value="turbo" data-i18n="turbo (8 steps)">turbo (8 steps)</option>
           <option value="base">base</option>
         </select>
       </div>
@@ -126,7 +127,7 @@
          base-only. Changing the adapter or scale reloads the DiT. -->
     <div class="grid-2" data-only="qwen21">
       <div class="field">
-        <label for="lora">LoRA <span class="hint">bare file name · turbo &amp; base</span></label>
+        <label for="lora">LoRA <span class="hint" data-i18n="bare file name · turbo &amp; base">bare file name · turbo &amp; base</span></label>
         <input id="lora" type="text" placeholder="dmd2.safetensors">
       </div>
       <div class="field">
@@ -142,38 +143,38 @@
          backdrop and the qwen21 "reference" fields are hidden: white =
          repaint, black / untouched = keep. -->
     <div class="edit-block" data-only="edit-or-inpaint">
-      <h3 class="section-title" data-only="qwen21-edit">Image edit</h3>
-      <h3 class="section-title" data-only="zimage-inpaint">Inpaint · brush mask</h3>
+      <h3 class="section-title" data-only="qwen21-edit" data-i18n="Image edit">Image edit</h3>
+      <h3 class="section-title" data-only="zimage-inpaint" data-i18n="Inpaint · brush mask">Inpaint · brush mask</h3>
       <div class="field" data-only="qwen21-edit">
-        <label for="reference-file">Reference image <span class="hint">PNG / JPEG / WebP · required</span></label>
+        <label for="reference-file">Reference image <span class="hint" data-i18n="PNG / JPEG / WebP · required">PNG / JPEG / WebP · required</span></label>
         <input id="reference-file" type="file" accept="image/*">
       </div>
-      <p id="reference-empty" class="note edit-empty" data-only="qwen21-edit">Upload an image to start editing. The engine cover-fits it to the output canvas (same crop is applied to the mask).</p>
-      <p class="note edit-empty" data-only="zimage-inpaint">Upload a control image in the <strong>ControlNet Union</strong> section below, then paint <strong>white</strong> on the mask canvas where pixels should be regenerated (black / untouched = keep). Both the control image and a painted mask are required.</p>
+      <p id="reference-empty" class="note edit-empty" data-only="qwen21-edit" data-i18n="Upload an image to start editing. The engine cover-fits it to the output canvas (same crop is applied to the mask).">Upload an image to start editing. The engine cover-fits it to the output canvas (same crop is applied to the mask).</p>
+      <p class="note edit-empty" data-only="zimage-inpaint">Upload a control image in the <strong data-i18n="ControlNet Union">ControlNet Union</strong> section below, then paint <strong>white</strong> on the mask canvas where pixels should be regenerated (black / untouched = keep). Both the control image and a painted mask are required.</p>
       <div id="mask-editor" hidden>
         <div id="mask-stage" class="mask-stage">
           <img id="reference-preview" alt="Reference image preview">
-          <canvas id="mask-canvas" aria-label="Paint the areas to regenerate"></canvas>
+          <canvas id="mask-canvas" aria-label="Paint the areas to regenerate" data-i18n-aria-label="Paint the areas to regenerate"></canvas>
         </div>
         <p class="note edit-note" data-only="qwen21-edit">Paint <strong>white</strong> where the image should be regenerated. Untouched pixels follow the reference trajectory. With no mask the whole image is edited at the denoising strength.</p>
         <p class="note edit-note" data-only="zimage-inpaint">Paint <strong>white</strong> = repaint, <strong>black / untouched</strong> = keep. This is the single-channel mask sent as <code>mask_image</code>; it must be painted before queueing an inpaint job.</p>
         <div class="grid-2">
           <div class="field">
-            <label for="brush-mode">Brush</label>
+            <label for="brush-mode" data-i18n="Brush">Brush</label>
             <select id="brush-mode">
-              <option value="paint">Paint (regenerate)</option>
-              <option value="erase">Erase (keep)</option>
+              <option value="paint" data-i18n="Paint (regenerate)">Paint (regenerate)</option>
+              <option value="erase" data-i18n="Erase (keep)">Erase (keep)</option>
             </select>
           </div>
           <div class="field">
-            <label for="brush-size">Brush size <span class="hint" id="brush-size-hint">32 px</span></label>
+            <label for="brush-size">Brush size <span class="hint" id="brush-size-hint" data-i18n="32 px">32 px</span></label>
             <input id="brush-size" type="range" min="4" max="160" step="2" value="32">
           </div>
         </div>
         <div class="button-row">
-          <button id="mask-clear" class="btn btn-ghost btn-sm" type="button">Clear mask</button>
-          <button id="mask-fill" class="btn btn-ghost btn-sm" type="button">Paint all white</button>
-          <button id="reference-remove" class="btn btn-ghost btn-sm" type="button" data-only="qwen21-edit">Remove image</button>
+          <button id="mask-clear" class="btn btn-ghost btn-sm" type="button" data-i18n="Clear mask">Clear mask</button>
+          <button id="mask-fill" class="btn btn-ghost btn-sm" type="button" data-i18n="Paint all white">Paint all white</button>
+          <button id="reference-remove" class="btn btn-ghost btn-sm" type="button" data-only="qwen21-edit" data-i18n="Remove image">Remove image</button>
         </div>
         <div class="grid-2" data-only="qwen21-edit">
           <div class="field">
@@ -191,45 +192,45 @@
            fields are only sent when at least one differs from its default, so
            an ordinary qwen21-edit job still uses the basic edit export. -->
       <div id="advanced-edit" class="advanced-edit" data-only="qwen21-edit">
-        <h4 class="section-title">Advanced edit <span class="hint">outpainting / LanPaint / RGBA</span></h4>
-        <p id="advanced-unavailable" class="note edit-note" hidden><strong>Unavailable:</strong> the loaded native library does not export <code>qzi_generate_qwen21_edit_ex</code>. Ordinary image editing still works.</p>
-        <p class="note edit-note">Margins <strong>enlarge the output canvas</strong> (width / height stay the final size); the reference is fitted into the remaining inner rectangle. Every margin must be a multiple of 32 px and leave at least a 32×32 source. LanPaint needs a painted mask and cannot be combined with margins.</p>
+        <h4 class="section-title">Advanced edit <span class="hint" data-i18n="outpainting / LanPaint / RGBA">outpainting / LanPaint / RGBA</span></h4>
+        <p id="advanced-unavailable" class="note edit-note" hidden><strong data-i18n="Unavailable:">Unavailable:</strong> the loaded native library does not export <code>qzi_generate_qwen21_edit_ex</code>. Ordinary image editing still works.</p>
+        <p class="note edit-note">Margins <strong data-i18n="enlarge the output canvas">enlarge the output canvas</strong> (width / height stay the final size); the reference is fitted into the remaining inner rectangle. Every margin must be a multiple of 32 px and leave at least a 32×32 source. LanPaint needs a painted mask and cannot be combined with margins.</p>
         <div class="grid-2">
           <div class="field">
-            <label for="margin-top">Top margin <span class="hint">px · step 32</span></label>
+            <label for="margin-top">Top margin <span class="hint" data-i18n="px · step 32">px · step 32</span></label>
             <input id="margin-top" type="number" min="0" max="2048" step="32" value="0">
           </div>
           <div class="field">
-            <label for="margin-bottom">Bottom margin <span class="hint">px · step 32</span></label>
+            <label for="margin-bottom">Bottom margin <span class="hint" data-i18n="px · step 32">px · step 32</span></label>
             <input id="margin-bottom" type="number" min="0" max="2048" step="32" value="0">
           </div>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="margin-left">Left margin <span class="hint">px · step 32</span></label>
+            <label for="margin-left">Left margin <span class="hint" data-i18n="px · step 32">px · step 32</span></label>
             <input id="margin-left" type="number" min="0" max="2048" step="32" value="0">
           </div>
           <div class="field">
-            <label for="margin-right">Right margin <span class="hint">px · step 32</span></label>
+            <label for="margin-right">Right margin <span class="hint" data-i18n="px · step 32">px · step 32</span></label>
             <input id="margin-right" type="number" min="0" max="2048" step="32" value="0">
           </div>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="model-mode">Model mode</label>
+            <label for="model-mode" data-i18n="Model mode">Model mode</label>
             <select id="model-mode">
-              <option value="0">Masked denoising</option>
-              <option value="2">LanPaint · 2 iterations</option>
-              <option value="3">LanPaint · 5 iterations</option>
-              <option value="4">LanPaint · 10 iterations</option>
-              <option value="5">LanPaint · 15 iterations</option>
+              <option value="0" data-i18n="Masked denoising">Masked denoising</option>
+              <option value="2" data-i18n="LanPaint · 2 iterations">LanPaint · 2 iterations</option>
+              <option value="3" data-i18n="LanPaint · 5 iterations">LanPaint · 5 iterations</option>
+              <option value="4" data-i18n="LanPaint · 10 iterations">LanPaint · 10 iterations</option>
+              <option value="5" data-i18n="LanPaint · 15 iterations">LanPaint · 15 iterations</option>
             </select>
           </div>
           <div class="field">
-            <label for="rgba">Output channels</label>
+            <label for="rgba" data-i18n="Output channels">Output channels</label>
             <select id="rgba">
-              <option value="0">RGB (default)</option>
-              <option value="1">RGBA · generated alpha</option>
+              <option value="0" data-i18n="RGB (default)">RGB (default)</option>
+              <option value="1" data-i18n="RGBA · generated alpha">RGBA · generated alpha</option>
             </select>
           </div>
         </div>
@@ -241,13 +242,13 @@
          img2img starting point, so clothing / pose can change while the face
          stays the same. Mutually exclusive with the edit / control modes. -->
     <div class="edit-block" data-only="qwen21-identity">
-      <h3 class="section-title">Identity references <span class="hint">Wan2GP image_refs</span></h3>
+      <h3 class="section-title">Identity references <span class="hint" data-i18n="Wan2GP image_refs">Wan2GP image_refs</span></h3>
       <p class="note edit-note">Upload 1–10 photos of the same person. The engine starts from noise and uses these as identity conditions, so wardrobe / pose / viewpoint can change freely. For scripted callers the API also accepts local PNG paths in <code>identity_refs</code>.</p>
       <div class="field">
         <label for="identity-file">Reference images <span class="hint">PNG / JPEG / WebP · max 10</span></label>
         <input id="identity-file" type="file" accept="image/*" multiple>
       </div>
-      <p id="identity-empty" class="note edit-empty">No identity references yet. Upload at least one photo.</p>
+      <p id="identity-empty" class="note edit-empty" data-i18n="No identity references yet. Upload at least one photo.">No identity references yet. Upload at least one photo.</p>
       <div id="identity-thumbs" class="identity-thumbs"></div>
       <p class="hint">Loaded: <span id="identity-count">0/10</span></p>
       <div class="grid-2">
@@ -256,15 +257,15 @@
           <input id="identity-weight" type="range" min="20" max="100" step="1" value="70">
         </div>
         <div class="field">
-          <label for="identity-encode-side">Reference encode cap <span class="hint" id="identity-encode-hint">Auto</span></label>
+          <label for="identity-encode-side">Reference encode cap <span class="hint" id="identity-encode-hint" data-i18n="Auto">Auto</span></label>
           <input id="identity-encode-side" type="range" min="0" max="1024" step="16" value="0">
         </div>
       </div>
-      <p class="hint">Lower encode cap reduces VAE memory for large reference photos; the visible output resolution is unchanged.</p>
+      <p class="hint" data-i18n="Lower encode cap reduces VAE memory for large reference photos; the visible output resolution is unchanged.">Lower encode cap reduces VAE memory for large reference photos; the visible output resolution is unchanged.</p>
     </div>
 
     <div class="field" data-only="zimage">
-      <label for="checkpoint">Checkpoint</label>
+      <label for="checkpoint" data-i18n="Checkpoint">Checkpoint</label>
       <select id="checkpoint">
         <option value="bf16">bf16</option>
         <option value="nunchaku">nunchaku (int4)</option>
@@ -280,48 +281,48 @@
          deliberately keeps its "raw" semantics. Real Union weights come from
          zimage_control_dir. -->
     <div class="edit-block control-block" data-only="zimage-control">
-      <h3 class="section-title">ControlNet Union · guide preprocessing</h3>
+      <h3 class="section-title" data-i18n="ControlNet Union · guide preprocessing">ControlNet Union · guide preprocessing</h3>
       <p class="note edit-note" data-only="zimage-inpaint">Inpaint mode: this control image is paired with the brush mask above. The job is posted as <code>model=zimage-inpaint</code> (or a control request carrying <code>mask_image</code>); both rasters are required.</p>
       <div class="field">
-        <label for="control-file">Control image <span class="hint">PNG / JPEG / WebP · required · an ordinary photo is fine</span></label>
+        <label for="control-file">Control image <span class="hint" data-i18n="PNG / JPEG / WebP · required · an ordinary photo is fine">PNG / JPEG / WebP · required · an ordinary photo is fine</span></label>
         <input id="control-file" type="file" accept="image/*">
       </div>
       <div class="grid-2">
         <div class="field">
-          <label for="control-preprocess">Guide preprocessing</label>
+          <label for="control-preprocess" data-i18n="Guide preprocessing">Guide preprocessing</label>
           <select id="control-preprocess">
             <option value="auto">auto (follow control type)</option>
             <option value="raw">raw (keep pixels, WanGP "V")</option>
-            <option value="canny" selected>canny edges (WanGP "EV")</option>
-            <option value="scribble">scribble (WanGP "S")</option>
-            <option value="depth">depth (WanGP "DV")</option>
-            <option value="pose">pose / DWPose (WanGP "PV")</option>
-            <option value="gray">gray (WanGP "C")</option>
+            <option value="canny" selected data-i18n="canny edges (WanGP &quot;EV&quot;)">canny edges (WanGP "EV")</option>
+            <option value="scribble" data-i18n="scribble (WanGP &quot;S&quot;)">scribble (WanGP "S")</option>
+            <option value="depth" data-i18n="depth (WanGP &quot;DV&quot;)">depth (WanGP "DV")</option>
+            <option value="pose" data-i18n="pose / DWPose (WanGP &quot;PV&quot;)">pose / DWPose (WanGP "PV")</option>
+            <option value="gray" data-i18n="gray (WanGP &quot;C&quot;)">gray (WanGP "C")</option>
           </select>
         </div>
         <div class="field">
-          <label for="control-preprocess-side">Guide max side <span class="hint" id="control-preprocess-side-hint">1024 px</span></label>
+          <label for="control-preprocess-side">Guide max side <span class="hint" id="control-preprocess-side-hint" data-i18n="1024 px">1024 px</span></label>
           <input id="control-preprocess-side" type="range" min="256" max="2048" step="256" value="1024">
         </div>
       </div>
-      <p class="note edit-note">The WebUI runs the estimator, not the native library. <strong>canny / scribble / gray / depth</strong> work out of the box with dependency-free operators; <strong>pose</strong> and learned depth / contour use WanGP ONNX assets from <code>preprocess_dir</code> in <code>QwenZImage.config.json</code> (or <code>QZI_PREPROCESS_DIR</code>). Only the resulting guide is posted to <code>/api/jobs</code>.</p>
+      <p class="note edit-note">The WebUI runs the estimator, not the native library. <strong data-i18n="canny / scribble / gray / depth">canny / scribble / gray / depth</strong> work out of the box with dependency-free operators; <strong data-i18n="pose">pose</strong> and learned depth / contour use WanGP ONNX assets from <code>preprocess_dir</code> in <code>QwenZImage.config.json</code> (or <code>QZI_PREPROCESS_DIR</code>). Only the resulting guide is posted to <code>/api/jobs</code>.</p>
       <p id="control-empty" class="note edit-empty">Upload a photo (or an already-formatted guide). The selected preprocessing mode turns it into a Z-Image ControlNet guide; choose <strong>raw</strong> to keep the pixels exactly as supplied.</p>
       <div id="control-editor" hidden>
         <img id="control-preview" class="control-preview" alt="Preprocessed control guide preview">
         <p id="control-preprocess-info" class="note edit-note" hidden></p>
         <div class="button-row">
-          <button id="control-reprocess" class="btn btn-ghost btn-sm" type="button">Re-run preprocessing</button>
-          <button id="control-remove" class="btn btn-ghost btn-sm" type="button">Remove image</button>
+          <button id="control-reprocess" class="btn btn-ghost btn-sm" type="button" data-i18n="Re-run preprocessing">Re-run preprocessing</button>
+          <button id="control-remove" class="btn btn-ghost btn-sm" type="button" data-i18n="Remove image">Remove image</button>
         </div>
         <div class="grid-2">
           <div class="field">
-            <label for="control-type">Control type</label>
+            <label for="control-type" data-i18n="Control type">Control type</label>
             <select id="control-type">
               <option value="auto">auto</option>
-              <option value="pose">pose</option>
-              <option value="canny">canny</option>
-              <option value="depth">depth</option>
-              <option value="scribble">scribble</option>
+              <option value="pose" data-i18n="pose">pose</option>
+              <option value="canny" data-i18n="canny">canny</option>
+              <option value="depth" data-i18n="depth">depth</option>
+              <option value="scribble" data-i18n="scribble">scribble</option>
               <option value="raw">raw</option>
             </select>
           </div>
@@ -330,47 +331,47 @@
             <input id="control-scale" type="range" min="0" max="2" step="0.05" value="0.65">
           </div>
         </div>
-        <p class="note edit-note"><strong>Real weights required:</strong> configure the Z-Image Turbo Fun ControlNet Union weights via <code>zimage_control_dir</code> in <code>QwenZImage.config.json</code> (or <code>QZI_ZIMAGE_CONTROL_DIR</code>). The bundled reference backend only performs a deterministic byte comparison and emits noise — it is not real ControlNet inference.</p>
+        <p class="note edit-note"><strong data-i18n="Real weights required:">Real weights required:</strong> configure the Z-Image Turbo Fun ControlNet Union weights via <code>zimage_control_dir</code> in <code>QwenZImage.config.json</code> (or <code>QZI_ZIMAGE_CONTROL_DIR</code>). The bundled reference backend only performs a deterministic byte comparison and emits noise — it is not real ControlNet inference.</p>
       </div>
     </div>
 
-    <button id="generate" class="btn btn-primary btn-block" type="button">Queue generation</button>
-    <p class="note">Jobs run strictly one at a time on the native engine. This console uses no Go process, no HTTP hop to a sidecar — only the C ABI via .NET.</p>
+    <button id="generate" class="btn btn-primary btn-block" type="button" data-i18n="Queue generation">Queue generation</button>
+    <p class="note" data-i18n="Jobs run strictly one at a time on the native engine. This console uses no Go process, no HTTP hop to a sidecar — only the C ABI via .NET.">Jobs run strictly one at a time on the native engine. This console uses no Go process, no HTTP hop to a sidecar — only the C ABI via .NET.</p>
   </section>
 
   <div class="right-column">
-    <section class="panel" aria-label="Jobs">
+    <section class="panel" aria-label="Jobs" data-i18n-aria-label="Jobs">
       <div class="panel-head">
-        <h2>Jobs</h2>
+        <h2 data-i18n="Jobs">Jobs</h2>
         <div class="head-actions">
-          <span id="sse-pill" class="pill pill-wait">SSE connecting…</span>
-          <button id="jobs-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          <span id="sse-pill" class="pill pill-wait" data-i18n="SSE connecting…">SSE connecting…</span>
+          <button id="jobs-refresh" class="btn btn-ghost btn-sm" type="button" data-i18n="Refresh">Refresh</button>
         </div>
       </div>
       <div class="table-wrap">
         <table class="job-table">
           <thead>
-            <tr><th>ID</th><th>Model</th><th>Status</th><th>Progress</th><th>Output</th><th></th></tr>
+            <tr><th data-i18n="ID">ID</th><th data-i18n="Model">Model</th><th data-i18n="Status">Status</th><th data-i18n="Progress">Progress</th><th data-i18n="Output">Output</th><th></th></tr>
           </thead>
           <tbody id="job-rows"></tbody>
         </table>
       </div>
-      <p id="jobs-empty" class="empty">No jobs yet. Submit a request on the left.</p>
+      <p id="jobs-empty" class="empty" data-i18n="No jobs yet. Submit a request on the left.">No jobs yet. Submit a request on the left.</p>
     </section>
 
-    <section class="panel" aria-label="Output gallery">
+    <section class="panel" aria-label="Output gallery" data-i18n-aria-label="Output gallery">
       <div class="panel-head">
-        <h2>Outputs</h2>
+        <h2 data-i18n="Outputs">Outputs</h2>
         <div class="head-actions">
-          <button id="select-all" class="btn btn-ghost btn-sm" type="button">Select all</button>
-          <button id="clear-selection" class="btn btn-ghost btn-sm" type="button">Clear</button>
-          <button id="restore-selected" class="btn btn-ghost btn-sm" type="button" title="Restore the most recently deleted files">Undo delete</button>
-          <button id="delete-selected" class="btn btn-danger btn-sm" type="button">Delete</button>
-          <button id="gallery-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          <button id="select-all" class="btn btn-ghost btn-sm" type="button" data-i18n="Select all">Select all</button>
+          <button id="clear-selection" class="btn btn-ghost btn-sm" type="button" data-i18n="Clear">Clear</button>
+          <button id="restore-selected" class="btn btn-ghost btn-sm" type="button" title="Restore the most recently deleted files" data-i18n-title="Restore the most recently deleted files" data-i18n="Undo delete">Undo delete</button>
+          <button id="delete-selected" class="btn btn-danger btn-sm" type="button" data-i18n="Delete">Delete</button>
+          <button id="gallery-refresh" class="btn btn-ghost btn-sm" type="button" data-i18n="Refresh">Refresh</button>
         </div>
       </div>
       <div id="gallery" class="gallery"></div>
-      <p id="gallery-empty" class="empty">No outputs yet.</p>
+      <p id="gallery-empty" class="empty" data-i18n="No outputs yet.">No outputs yet.</p>
     </section>
   </div>
 </main>
@@ -379,29 +380,29 @@
      `resolve/main` links and is served by /api/models; the browser may only
      pick a file id + variant, never supply an arbitrary URL or path. -->
 <div class="wide">
-  <section class="panel" id="models-panel" aria-label="Model downloads">
+  <section class="panel" id="models-panel" aria-label="Model downloads" data-i18n-aria-label="Model downloads">
     <div class="panel-head">
-      <h2>Model weights</h2>
+      <h2 data-i18n="Model weights">Model weights</h2>
       <div class="head-actions">
-        <span id="models-pill" class="pill pill-wait">loading…</span>
-        <button id="models-refresh" class="btn btn-ghost btn-sm" type="button">Refresh</button>
-        <button id="models-download-required" class="btn btn-primary btn-sm" type="button">Download required</button>
-        <button id="models-download-all" class="btn btn-ghost btn-sm" type="button">Download everything</button>
-        <button id="models-pause" class="btn btn-ghost btn-sm" type="button">Pause</button>
-        <button id="models-resume" class="btn btn-ghost btn-sm" type="button">Resume</button>
-        <button id="models-reset-all" class="btn btn-ghost btn-sm" type="button">Reset partials</button>
+        <span id="models-pill" class="pill pill-wait" data-i18n="loading…">loading…</span>
+        <button id="models-refresh" class="btn btn-ghost btn-sm" type="button" data-i18n="Refresh">Refresh</button>
+        <button id="models-download-required" class="btn btn-primary btn-sm" type="button" data-i18n="Download required">Download required</button>
+        <button id="models-download-all" class="btn btn-ghost btn-sm" type="button" data-i18n="Download everything">Download everything</button>
+        <button id="models-pause" class="btn btn-ghost btn-sm" type="button" data-i18n="Pause">Pause</button>
+        <button id="models-resume" class="btn btn-ghost btn-sm" type="button" data-i18n="Resume">Resume</button>
+        <button id="models-reset-all" class="btn btn-ghost btn-sm" type="button" data-i18n="Reset partials">Reset partials</button>
       </div>
     </div>
 
     <div class="models-meta">
       <label class="models-check">
         Variant
-        <select id="models-variant-select" aria-label="Preferred weight variant">
-          <option value="int8">int8 / quanto (recommended, smaller)</option>
+        <select id="models-variant-select" aria-label="Preferred weight variant" data-i18n-aria-label="Preferred weight variant">
+          <option value="int8" data-i18n="int8 / quanto (recommended, smaller)">int8 / quanto (recommended, smaller)</option>
           <option value="bf16">bf16 (full precision, larger)</option>
           <option value="vitl">vitl (Depth Anything V2 ViT-L)</option>
           <option value="vitb">vitb (Depth Anything V2 ViT-B)</option>
-          <option value="default">default (single-variant assets)</option>
+          <option value="default" data-i18n="default (single-variant assets)">default (single-variant assets)</option>
         </select>
       </label>
       <label class="models-check">
@@ -412,7 +413,7 @@
 
     <p class="note models-note">
       Downloads are <strong>resumable</strong>: each transfer writes
-      <code>&lt;target&gt;.qzi-part</code> and continues with an HTTP <code>Range</code>
+      <code>&lt;target&gt;.qzi-part</code> and continues with an HTTP <code data-i18n="Range">Range</code>
       request after a pause, a restart or a network failure. All addresses are the
       WanGP Hugging Face <code>resolve/main</code> links (no weights are bundled with
       this project; respect each upstream licence). Set <code>QZI_HF_MIRROR</code> before
@@ -422,38 +423,38 @@
     <div id="models-groups" class="models-groups"></div>
 
     <details class="models-details" id="manual-details">
-      <summary>Manual download — exact addresses, resumable commands &amp; config changes</summary>
+      <summary data-i18n="Manual download — exact addresses, resumable commands &amp; config changes">Manual download — exact addresses, resumable commands &amp; config changes</summary>
       <p class="note">
         Prefer a download manager or <code>curl</code>? The guide lists every URL, its exact
         destination path, a copy/paste-able <code>curl -L -C -</code> command and the config
         fragment. You can also copy a single URL / command from each row above.
       </p>
       <div class="button-row">
-        <button id="manual-load" class="btn btn-ghost btn-sm" type="button">Load guide</button>
-        <button id="manual-download" class="btn btn-ghost btn-sm" type="button">Download .md</button>
-        <button id="manual-copy" class="btn btn-ghost btn-sm" type="button">Copy all</button>
+        <button id="manual-load" class="btn btn-ghost btn-sm" type="button" data-i18n="Load guide">Load guide</button>
+        <button id="manual-download" class="btn btn-ghost btn-sm" type="button" data-i18n="Download .md">Download .md</button>
+        <button id="manual-copy" class="btn btn-ghost btn-sm" type="button" data-i18n="Copy all">Copy all</button>
       </div>
-      <pre id="manual-content" class="models-pre">Click “Load guide” to fetch the Markdown manual.</pre>
+      <pre id="manual-content" class="models-pre" data-i18n="Click “Load guide” to fetch the Markdown manual.">Click “Load guide” to fetch the Markdown manual.</pre>
     </details>
 
     <details class="models-details" id="config-details">
-      <summary>Configuration file — preview / apply</summary>
+      <summary data-i18n="Configuration file — preview / apply">Configuration file — preview / apply</summary>
       <p class="note">
         The WebUI can merge the six resolved model directories into the current
         <code id="config-platform-name">platform</code> section of
         <code id="config-target-path">QwenZImage.config.json</code>. Only those keys are
         touched, a timestamped <code>.bak.*</code> copy is made first, and the write is
-        atomic. <strong>Restart the WebUI afterwards</strong> — the native engine reads its
+        atomic. <strong data-i18n="Restart the WebUI afterwards">Restart the WebUI afterwards</strong> — the native engine reads its
         config once at startup. Environment variables (<code>QZI_*</code>) and
         <code>--models</code> take precedence over the file.
       </p>
       <div class="button-row">
-        <button id="config-preview" class="btn btn-ghost btn-sm" type="button">Preview merged JSON</button>
-        <button id="config-copy" class="btn btn-ghost btn-sm" type="button">Copy JSON</button>
-        <button id="config-apply" class="btn btn-danger btn-sm" type="button">Apply to config file</button>
+        <button id="config-preview" class="btn btn-ghost btn-sm" type="button" data-i18n="Preview merged JSON">Preview merged JSON</button>
+        <button id="config-copy" class="btn btn-ghost btn-sm" type="button" data-i18n="Copy JSON">Copy JSON</button>
+        <button id="config-apply" class="btn btn-danger btn-sm" type="button" data-i18n="Apply to config file">Apply to config file</button>
       </div>
       <p id="config-status" class="note"></p>
-      <pre id="config-content" class="models-pre">Click “Preview merged JSON” to see the exact file that would be written.</pre>
+      <pre id="config-content" class="models-pre" data-i18n="Click “Preview merged JSON” to see the exact file that would be written.">Click “Preview merged JSON” to see the exact file that would be written.</pre>
     </details>
   </section>
 </div>
@@ -462,8 +463,8 @@
   <div class="lightbox-bar">
     <span id="lightbox-name"></span>
     <div>
-      <button id="lightbox-download" class="btn btn-ghost btn-sm" type="button">Open original</button>
-      <button id="lightbox-close" class="btn btn-ghost btn-sm" type="button">Close ✕</button>
+      <button id="lightbox-download" class="btn btn-ghost btn-sm" type="button" data-i18n="Open original">Open original</button>
+      <button id="lightbox-close" class="btn btn-ghost btn-sm" type="button" data-i18n="Close ✕">Close ✕</button>
     </div>
   </div>
   <img id="lightbox-image" alt="Generated output preview">
