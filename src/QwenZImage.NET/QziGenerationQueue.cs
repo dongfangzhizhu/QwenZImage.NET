@@ -208,10 +208,15 @@ public sealed class QziGenerationQueue : IDisposable
 
     private QziJob Enqueue(GenerationOptions options, long? retryOf)
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new InvalidOperationException("The generation queue is closed.");
         long id = Interlocked.Increment(ref _nextId);
         QziJob job = new(id, options, retryOf) { Cancellation = new CancellationTokenSource() };
         _jobs[id] = job;
         lock (_idleLock) _activeCount++;
+        // Publish the initial Queued snapshot before handing the job to the
+        // dispatcher, so subscribers never observe Running/Done ahead of Queued.
+        Publish(job);
         if (!_queue.Writer.TryWrite(job))
         {
             job.Cancellation.Dispose();
@@ -220,7 +225,6 @@ public sealed class QziGenerationQueue : IDisposable
             OnJobTerminal();
             throw new InvalidOperationException("The generation queue is closed.");
         }
-        Publish(job);
         return job;
     }
 

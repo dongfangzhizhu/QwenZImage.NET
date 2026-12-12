@@ -43,6 +43,7 @@ artifacts/*
 .vscode/
 .idea/
 .DS_Store
+.workbuddy-ai/
 Thumbs.db
 
 # Generated sample images
