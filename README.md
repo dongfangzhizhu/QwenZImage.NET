@@ -1,45 +1,46 @@
 # QwenZImage.NET
 
-.NET 10 库，封装 **Qwen-Image 2.1**（turbo / base / LoRA / 图像编辑 / 身份参考）与 **Z-Image**（bf16 / Nunchaku int4 / ControlNet / 遮罩重绘）。托管代码通过源生成的 P/Invoke 直接调用进程内的 `QwenZImageNative`：生成路径里没有 Go、没有 sidecar 服务、没有 HTTP 或 JSON 跳转。
+English | [简体中文](README.zh-CN.md)
 
-- NuGet：<https://www.nuget.org/packages/QwenZImage.NET>
-- 仓库：<https://github.com/dongfangzhizhu/QwenZImage.NET>
-- 当前版本：**0.4.0**
+.NET 10 library wrapping **Qwen-Image 2.1** (Turbo / Base / LoRA / image editing / identity reference) and **Z-Image** (bf16 / Nunchaku int4 / ControlNet / mask inpainting). Managed code calls the in-process `QwenZImageNative` through source-generated P/Invoke — no Go, no sidecar service, and no HTTP or JSON hop on the generation path.
 
-## 目录
+- NuGet: <https://www.nuget.org/packages/QwenZImage.NET>
+- Repository: <https://github.com/dongfangzhizhu/QwenZImage.NET>
+- Version: **0.4.0**
 
-- [安装与前置条件](#安装与前置条件)
-- [快速上手](#快速上手)
-- [0.4.0 升级与优化](#040-升级与优化)
-- [0.3.0 新增能力](#030-新增能力)
-- [能力](#能力)
-- [配置](#配置)
-- [模型权重](#模型权重)
+## Contents
+
+- [Install and prerequisites](#install-and-prerequisites)
+- [Quick start](#quick-start)
+- [Capabilities](#capabilities)
+- [Performance](#performance)
+- [Configuration](#configuration)
+- [Model weights](#model-weights)
 - [WebUI](#webui)
-- [参数规则](#参数规则)
-- [NuGet 包内容](#nuget-包内容)
-- [从源码构建](#从源码构建)
-- [文档索引](#文档索引)
-- [发布](#发布)
-- [许可与声明](#许可与声明)
+- [Parameter rules](#parameter-rules)
+- [NuGet package contents](#nuget-package-contents)
+- [Build from source](#build-from-source)
+- [What's new in 0.4.0](#whats-new-in-040)
+- [Documentation](#documentation)
+- [License](#license)
 
-## 安装与前置条件
+## Install and prerequisites
 
 ```bash
 dotnet add package QwenZImage.NET
 ```
 
-- 要求 **.NET 10**；一个包同时提供 `win-x64` 与 `linux-x64` native 库，无需另装运行时。macOS 不在支持范围内。
-- **包内 native 是参考后端**（`qzi_stub.c`）：只输出由 prompt / seed / 尺寸哈希出的确定性**噪点图**，用于无 GPU 环境验证 ABI、进度、队列与内存契约，**不是图像模型**。
-- 出真图需要自行编译 CUDA 版 native（见[从源码构建](#从源码构建)），再用 `QZI_NATIVE_LIBRARY` 指向它，或替换包内 `runtimes/<rid>/native/` 中的文件。
-- 用 `client.GetHealth().IsReferenceBackend` 判断当前加载的是哪种后端。「参数都对却全是噪点」几乎都是这个原因。
+- Requires **.NET 10**. One package ships both `win-x64` and `linux-x64` native libraries; macOS is not supported.
+- The native library bundled in the package is the **reference backend** (`qzi_stub.c`): it emits a deterministic noise image hashed from prompt / seed / size. Use it to verify ABI, progress, queues and memory contracts without a GPU — it is **not an image model**.
+- Real images require a CUDA build of the native library (see [Build from source](#build-from-source)). Point `QZI_NATIVE_LIBRARY` at it, or replace the file under `runtimes/<rid>/native/`.
+- Check `client.GetHealth().IsReferenceBackend` to see which backend is loaded. Noise-only output with valid parameters almost always means the reference backend is active.
 
-## 快速上手
+## Quick start
 
 ```csharp
 using QwenZImage.NET;
 
-using QziClient client = new();   // 自动读取 QwenZImage.config.json
+using QziClient client = new();   // reads QwenZImage.config.json automatically
 
 IProgress<GenerationProgress> progress = new Progress<GenerationProgress>(
     p => Console.WriteLine($"{p.Phase} {p.Completed}/{p.Total}"));
@@ -56,77 +57,100 @@ Console.WriteLine(client.GetHealth().IsReferenceBackend
     ? "reference backend (noise)" : "real C/CUDA backend");
 ```
 
-客户端有三种构造方式：
+Three ways to construct the client:
 
-| 方式 | 用途 |
+| Constructor | Use |
 | --- | --- |
-| `new QziClient()` | 读取默认配置文件 |
-| `new QziClient(QziClientOptions.FromConfig(path))` | 指定配置文件 |
-| `new QziClient(new QziClientOptions { ... })` | 完全用代码指定，优先级最高 |
+| `new QziClient()` | Uses the default config lookup |
+| `new QziClient(QziClientOptions.FromConfig(path))` | Explicit config file |
+| `new QziClient(new QziClientOptions { ... })` | Fully code-defined options (highest priority) |
 
-## 0.4.0 升级与优化
+## Capabilities
 
-0.4.0 围绕**与 Python（Wan2GP / Diffusers）的功能与数值一致性**、**CUDA 推理性能**及**托管层并发/安全性**进行全面升级（完整设计与对照清单见 [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md)）：
-
-| 类别 | 主要改动 |
+| Capability | Entry point |
 | --- | --- |
-| **CUDA Kernel 与显存池** | 修复 `qzen_prefix_limited_bf16_kernel` 在线 softmax NaN 缺陷；将 `prefix_limited` / `prefix_causal` / `head_rms_norm` / `rope_text` / `gqa_causal` / `text_qk_rope` 升级为 warp/block 并行；开启 CUDA `-O3`；修复 `cublasLt` 32 MiB 显存泄漏；WDDM 自适应默认内存池释放阈值（并支持 `QZEN_GPU_POOL_RELEASE_MIB`） |
-| **Qwen-Image 2.1 对齐与提速** | 文本编码默认启用前向后裁切 `drop_idx = 14`（`QZEN_Q21_POST_DROP`）并支持 36 层内存常驻缓存（`QZEN_TEXT_RAM_CACHE`）；修复多图身份参考 `visual_canvas` 内存覆盖、多图 `cu_seqlens` 分段注意力、GPU 3D→1D RoPE 残留、Base CFG+IdentityRef 崩溃、CFG 范数重缩放（`QZEN_Q21_CFG_NORM`）、Red Canvas 外扩步数/噪声对齐、LoRA 任意 rank 与 `img_mlp.*` 合并，以及 VAE 融合 `rms_norm_silu` |
-| **Z-Image 与量化加载器** | 修复 `hidden_states[-2]` 文本层偏移（默认 35 层）、编码器下采样不对称填充 `(0,1,0,1)`、FP8 E4M3 完整范围与 128×128 块缩放、GGUF Q4_0/Q4_1/Q5_0/Q5_1 偏移覆盖并补齐 Q2_K/Q3_K；Z-Image 调制参数改为 stream-ordered 异步上传（消除 264 次/图同步阻塞）、缓存 VAE、切换 `bf16 ↔ nunchaku` 复用文本编码器、OpenMP 并行化 Nunchaku pack |
-| **Native ABI / .NET SDK / 队列** | 保持 **C ABI v1 100% 二进制兼容**；打通中步协作取消（Qwen21 & Z-Image）；启动时强制按 live VRAM 解析默认 `memory_profile`；4 个 Z-Image 逐组件覆盖接入完整 `QziConfig` → `QziClientOptions` → `NativeConfigScope` 链路；`QziGenerationQueue` 改为加锁不可变快照 + 有界频道 + 事件驱动 `WaitForIdleAsync`；`QziRasterImage` 接入 `ArrayPool` 并支持调色板（`PLTE`/`tRNS`）与 16-bit PNG；`qzi_png` 改为零拷贝流式 CRC32 与线程安全静态表 |
-| **WebUI 安全与预处理对齐** | 修复 `identity_refs` 任意本地 PNG 路径读取漏洞（默认仅允许 base64/data URL，可通过 `QZI_WEBUI_ALLOW_LOCAL_PATHS=1` 显式开启）；移除状态修改型 `GET /api/unload`（仅保留 `POST /api/unload`）；脱敏 500 响应；修复 `WebUiConfig` 丢失 `memory_profile`；下载器支持 HTTP `416` 自动清空残片重下；DWPose 修复 RGB→BGR、无人返回黑图并补齐手部/面部关键点 |
-
-全部改动已通过 **Windows 参考构建 (`qzi_abi_smoke`) + Windows CUDA `sm_89` 构建 (`qzi_abi_smoke`) + Linux GCC 构建 (`ctest 3/3`) + 255 个托管单元测试（136 core + 119 WebUI）**。
-
-## 0.3.0 新增能力
-
-| 新增 | 说明 | 入口 |
-| --- | --- | --- |
-| 完整 Qwen3-VL 视觉塔 | 身份参考不再只靠 VAE latent：`<\|image_pad\|>` + deepstack + 图像 grid mRoPE 与 VAE 参考 latent 双条件化，DiT 按 Wan2GP 4-slot joint 展开 | `GenerateQwen21IdentityRef(Async)` |
-| 真正的低显存换入换出 | `low` / `lowest` 让 GPU 只保留 1 层 DiT 权重（约 0.2 GiB），其余每层每步从 checkpoint 换入；同种子输出与 `high` 字节一致。LoRA 请求自动回退常驻 | `SetMemoryProfile` |
-| Z-Image 逐组件替换 | DiT / VAE / text encoder / tokenizer 可分别指向 BF16、Quanto INT8、Nunchaku int4、FP8 或 GGUF 文件；不设置时保持原单包行为 | `zimage_*_dir` 配置项或 `QZI_ZIMAGE_*` 环境变量 |
-
-这三项改动已通过 **C ABI 冒烟测试 + 250 个托管单元测试**，并在本机 RTX 4090 + 本地模型上用真实 CUDA 后端完成出图验证；验证方式见[发布包真机验证](#发布包真机验证)。
-
-**0.3.1 补丁**：修复 Qwen3-VL 视觉提示的 tokenizer 标记偏移计数——少量 `<|image_pad|>`（例如 256×256 身份参考）时标记错位会导致 `visual prompt produced N image pad slots` 错误；现在任意 pad 数量都能正确对齐。
-
-## 能力
-
-| 能力 | 入口 |
-| --- | --- |
-| Qwen-Image 2.1 文生图（turbo / base / LoRA） | `GenerateQwen21(Async)` · `QwenImageOptions` |
-| 图像编辑（参考图 / mask / strength） | `GenerateQwen21Edit(Async)` · `Qwen21EditOptions` |
-| 高级编辑（外扩 / LanPaint / RGBA） | `GenerateQwen21EditEx(Async)` · `Qwen21EditExOptions` |
-| 身份参考（Wan2GP `image_refs`） | `GenerateQwen21IdentityRef(Async)` · `Qwen21IdentityRefOptions` |
-| Z-Image Turbo（bf16 / Nunchaku int4） | `GenerateZImage(Async)` · `ZImageOptions` |
+| Qwen-Image 2.1 text-to-image (Turbo / Base / LoRA) | `GenerateQwen21(Async)` · `QwenImageOptions` |
+| Image editing (reference image / mask / strength) | `GenerateQwen21Edit(Async)` · `Qwen21EditOptions` |
+| Advanced editing (Red Canvas outpainting / LanPaint / RGBA) | `GenerateQwen21EditEx(Async)` · `Qwen21EditExOptions` |
+| Identity reference (Wan2GP `image_refs`) | `GenerateQwen21IdentityRef(Async)` · `Qwen21IdentityRefOptions` |
+| Z-Image Turbo (bf16 / Nunchaku int4) | `GenerateZImage(Async)` · `ZImageOptions` |
 | Z-Image ControlNet Union 2.1 | `GenerateZImageControl(Async)` · `ZImageControlOptions` |
-| Z-Image 遮罩重绘 | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
-| 低显存 / 内存 profile | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
-| 串行队列 / 取消 / 重试 / 进度事件 | `QziGenerationQueue` |
-| 零拷贝直写流 | `WriteTo(Async)` |
+| Z-Image mask inpainting | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
+| Low-VRAM memory profiles | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
+| Serial queue / cancellation / retry / progress events | `QziGenerationQueue` |
+| Zero-copy streaming output | `WriteTo(Async)` |
 
-### 可选能力探测
+### Optional capability probing
 
-上表前八项是 ABI v1 的可选导出，用下列属性探测后再调用；`SupportsInpaint` 依赖 `SupportsControlNet`。
+The features above are additive ABI v1 exports. Probe before calling; `SupportsInpaint` requires `SupportsControlNet`.
 
 ```text
 SupportsImageEditing   SupportsControlNet       SupportsAdvancedEditing
 SupportsInpaint        SupportsIdentityReference SupportsLowVram
 ```
 
-### 关键语义
+### Key semantics
 
-- **身份参考**：对齐 Wan2GP `image_refs`，支持 1–10 张带权重的参考图与编码上限。真实 CUDA 后端从纯噪声起步，用 VAE 参考 latent 与完整 Qwen3-VL 视觉塔（`<|image_pad|>` + deepstack + 图像 grid mRoPE）双条件化；DiT 采用 Wan2GP 的 4-slot joint 展开，可同时锁脸与大改服装。
-- **低显存 profile**：`auto` 按设备总显存选择预算；`high` / `balanced` / `low` / `lowest` 调整 CUDA 分配器释放阈值（默认 24 GiB，`lowest` 为 256 MiB）与参考图编码上限（768 → 512 / 384 px）。`low` / `lowest` 还启用真正的 **DiT 逐块换入换出**（mmgp block swapping）：GPU 只保留 1 层 INT8 权重，其余 31 层每步从 checkpoint 换入，DiT 显存从 6.8 GiB 降到约 0.2 GiB，数值无损（同种子输出 SHA-256 与 `high` 一致）；带 LoRA 时自动回退常驻。WebUI 顶栏提供 `VRAM: ...` 下拉。
-- **控制图**：核心库按 **raw raster** 语义消费，不做姿态 / 边缘 / 深度估计；WebUI 负责把上传的普通照片预处理成 guide。
+- **Identity reference**: follows Wan2GP `image_refs` with 1–10 weighted reference images. The real CUDA backend starts from pure noise and conditions on both VAE reference latents and the full Qwen3-VL vision tower (`<|image_pad|>` + deepstack + image-grid mRoPE); the DiT uses Wan2GP's 4-slot joint expansion.
+- **Low-VRAM profiles**: `auto` resolves from device VRAM; `high` / `balanced` / `low` / `lowest` adjust the CUDA allocator release threshold (24 GiB default, 256 MiB for `lowest`) and the reference encode cap (768 → 512 / 384 px). `low` / `lowest` also enable per-block DiT swapping: only one layer stays on the GPU while the other 31 stream from the checkpoint per step, reducing DiT VRAM from about 6.8 GiB to about 0.2 GiB. Output is numerically equivalent rather than byte-identical: at 512×512 with the same seed the measured drift vs `high` is 1.28/255 mean absolute pixel difference (PSNR 36.2 dB), and the process GPU peak drops from 9,958 MiB to 3,494 MiB; requests with LoRA fall back to fully resident. The WebUI exposes a `VRAM: ...` selector in the header.
+- **Control images**: the core library consumes raw rasters and performs no pose / edge / depth estimation; the WebUI turns ordinary photos into guides.
+- **Concurrency**: one engine serves one request at a time; a concurrent call returns `QZI_ERR_BUSY`. Use `QziGenerationQueue` for multiple callers — it provides `Queued / Running / Done / Error / Cancelled` states, `WatchAsync()` events, cancellation and retry.
 
-### 并发
+## Performance
 
-一个 engine 同时只服务一个请求，并发会返回 `QZI_ERR_BUSY`。多调用方请用 `QziGenerationQueue` 串行分发；它提供 `Queued / Running / Done / Error / Cancelled` 状态、`WatchAsync()` 事件流、取消与重试。
+Measured in **Release** mode with the real CUDA engine (`artifacts/native/Windows-AMD64-cuda/QwenZImageNative.dll`, CUDA 13.3) on an **RTX 4090 24 GB / i9-13900K / 32 GB RAM / Windows 11** machine, using real weights: **24/24 cases passed**, 1,189.4 s cumulative wall time. Full methodology, per-phase timings, VRAM/power/CPU breakdown, quality metrics and caveats: **[docs/PERFORMANCE.md](docs/PERFORMANCE.md)**.
 
-## 配置
+- **Warm requests**: Qwen-Image 2.1 Turbo 512² 2.9–3.9 s, 1024² 6.2 s; Z-Image Turbo 512² 5.2–5.5 s (bf16 and int4 Nunchaku alike), 1024² 8.9 s.
+- **Cold start** is one-time weight upload: Qwen 512² 234.5 s (`ModelLoad` 106.8 s + `Text` phase 124.7 s; sampling itself 2.0 s), Z-Image 512² 86.4 s.
+- **Edits and identity references** are reference-encode bound: 25.0–35.3 s total, with `ImageEncode` taking 8.7–32.2 s (2 refs: 17.2 s) and DiT only 1.1–5.8 s.
+- **ControlNet / mask inpainting** are the slowest paths (186.3 s / 85.5 s) and are CPU-bound on the control-hint projections: GPU utilisation averages 4–8% with peaks of 99–100%.
+- **VRAM**: Qwen-Image 2.1 group peak 15,238 MiB (512² resident 9,958 MiB); Z-Image group peak 18,762 MiB (bf16 512² 13,034 MiB, ControlNet adds ~3.1 GiB). The `low` profile at 512² peaks at 3,494 MiB (−65%) due to per-block DiT swapping, costing 78.0 s DiT time.
+- **Quality**: all 24 outputs pass the independent PNG/noise check (adjacent-pixel Δ 1.84–5.32 for unconstrained generations vs ~85 for the noise backend; entropy 7.13–7.64 bits). Z-Image is byte-identical on repeat; Qwen Turbo T2I is pixel-equivalent (PSNR 29.2–34.5 dB) though not byte-identical; `low` vs `high` profile measures PSNR 36.2 dB.
 
-`QwenZImage.config.json` 指定模型权重目录：top-level 对所有平台生效，`windows` / `linux` / `osx` 按当前平台覆盖；`~` 开头会展开，`_` 开头的键视为注释。
+All 24 cases (output 512×512×3 unless noted):
+
+| Case | Output | Wall (s) | Largest phase | GPU peak (MiB) | Peak power (W) | Adjacent Δ / entropy | Repeatability |
+| --- | --- | ---: | --- | ---: | ---: | --- | --- |
+| `qwen21-turbo-512-cold` | 512×512×3 | 234.5 | text 124.7 | 9958 | 227 | 3.28 / 7.29 | - |
+| `qwen21-turbo-512-warm` | 512×512×3 | 3.9 | text 2.1 | 9958 | 258 | 3.29 / 7.27 | SHA differs; Δavg 2.34 (34.5 dB) |
+| `qwen21-turbo-512-warm2` | 512×512×3 | 2.9 | text 1.3 | 9958 | 291 | 3.26 / 7.28 | SHA differs; Δavg 2.64 (29.2 dB) |
+| `qwen21-turbo-1024` | 1024×1024×3 | 6.2 | DiT 3.3 | 15222 | 454 | 2.88 / 7.42 | - |
+| `qwen21-turbo-seed43-512` | 512×512×3 | 3.0 | DiT 1.4 | 15222 | 250 | 2.82 / 7.43 | seed change verified |
+| `qwen21-edit-512` | 512×512×3 | 35.3 | image encode 32.2 | 15222 | 295 | 0.31 / 6.77 | - |
+| `qwen21-edit-ex-outpaint-512` | 512×512×3 | 30.3 | image encode 25.3 | 15226 | 294 | 4.36 / 6.81 | - |
+| `qwen21-edit-ex-lanpaint-512` | 512×512×3 | 31.8 | image encode 26.1 | 15226 | 272 | 0.31 / 6.77 | - |
+| `qwen21-edit-ex-rgba-512` | 512×512×4 | 27.1 | image encode 24.2 | 15226 | 293 | 1.84 / 5.57 | - |
+| `qwen21-identity-512` | 512×512×3 | 25.0 | text 12.1 | 15234 | 293 | 3.29 / 7.44 | - |
+| `qwen21-identity-multi-512` | 512×512×3 | 30.3 | image encode 17.2 | 15238 | 270 | 3.76 / 7.44 | - |
+| `qwen21-base-512` | 512×512×3 | 72.1 | load 65.8 | 15236 | 307 | 5.32 / 7.34 | - |
+| `qwen21-turbo-lora-512` | 512×512×3 | 58.4 | load 54.8 | 15092 | 307 | 4.96 / 7.36 | - |
+| `zimage-bf16-512-cold` | 512×512×3 | 86.4 | load 49.2 | 13034 | 338 | 3.28 / 7.48 | - |
+| `zimage-bf16-512-warm` | 512×512×3 | 5.2 | text 4.3 | 13034 | 272 | 3.28 / 7.48 | byte-identical |
+| `zimage-bf16-1024` | 1024×1024×3 | 8.9 | text 4.7 | 15626 | 454 | 2.48 / 7.49 | - |
+| `zimage-bf16-seed43-512` | 512×512×3 | 5.2 | text 4.3 | 15626 | 395 | 2.94 / 7.13 | seed change verified |
+| `zimage-nunchaku-r32-512` | 512×512×3 | 44.4 | load 38.1 | 15626 | 392 | 3.81 / 7.51 | - |
+| `zimage-nunchaku-r32-512-warm` | 512×512×3 | 5.5 | text 4.4 | 15626 | 384 | 3.81 / 7.51 | byte-identical |
+| `zimage-nunchaku-r256-512` | 512×512×3 | 53.9 | load 47.9 | 15626 | 440 | 3.39 / 7.49 | - |
+| `zimage-control-512` | 512×512×3 | 186.3 | DiT 62.0 | 18762 | 273 | 3.57 / 7.64 | - |
+| `zimage-inpaint-512` | 512×512×3 | 85.5 | DiT 54.6 | 18762 | 165 | 0.78 / 6.66 | - |
+| `queue-2x-zimage-bf16-512` | 512×512×3 | 7.4 | serial 2× | 18762 | 387 | 3.14 / 7.37 | - |
+| `qwen21-turbo-low-profile-512` | 512×512×3 | 139.9 | DiT 78.0 | 3494 | 83 | 3.29 / 7.28 | vs `qwen21-turbo-512-cold`: Δavg 1.28 (36.2 dB) |
+
+GPU peak is the process-level device usage at the case peak (warm cases inherit the resident model from earlier cases in the same engine group); `Δavg` is the mean absolute pixel difference (0–255) against the referenced case. Per-phase totals, the full resource table and caveats are in [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+Reproduce with:
+
+```bash
+dotnet run --project tools/PerformanceBenchmark -c Release -- \
+  --native artifacts/native/Windows-AMD64-cuda/QwenZImageNative.dll \
+  --out artifacts/performance-benchmark/run
+```
+
+On Windows, `scripts/run-performance-benchmark.ps1` (or `scripts/run-performance-benchmark.bat`) builds and runs the whole suite in one step and writes `run.log` alongside the reports.
+
+## Configuration
+
+`QwenZImage.config.json` points at the model weight directories. Top-level keys apply to every platform; a `windows` / `linux` / `osx` object overrides them per platform. `~`-prefixed paths are expanded and keys starting with `_` are treated as comments.
 
 ```json
 {
@@ -147,34 +171,34 @@ SupportsInpaint        SupportsIdentityReference SupportsLowVram
 }
 ```
 
-**查找顺序**：`QZI_CONFIG` / `--config` → 程序目录 → 工作目录 → 二者向上最多 8 级 → `~/.config/QwenZImage/config.json`。
+**Lookup order**: `QZI_CONFIG` / `--config` → application directory → working directory → up to 8 parent levels of either → `~/.config/QwenZImage/config.json`.
 
-**优先级**：代码里显式传入的 `QziClientOptions` > `QZI_*` 环境变量 > 配置文件。每个 engine 在创建时快照自己的配置，多实例互不串扰。
+**Priority**: explicit `QziClientOptions` > `QZI_*` environment variables > config file. Each engine snapshots its configuration at creation time, so multiple instances do not interfere.
 
-| 环境变量 | 作用 |
+| Environment variable | Purpose |
 | --- | --- |
-| `QZI_CONFIG` | 配置文件路径 |
-| `QZI_NATIVE_LIBRARY` | 指定 native 库路径（切换到 CUDA 构建） |
-| `QZI_REQUIRE_REAL_BACKEND` | 设为 `1` 时禁止加载参考后端 |
-| `QZI_QWEN21_DIR` / `QZI_QWEN21_LORA_DIR` | Qwen-Image 2.1 权重目录 |
-| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` | Z-Image 默认 / Nunchaku / ControlNet 权重路径 |
-| `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | 逐组件覆盖 DiT / VAE / text encoder / tokenizer，支持 BF16 / FP8 / GGUF / 现有 INT4、INT8 |
-| `QZI_MODEL_CACHE` | 文本编码缓存目录 |
-| `QZI_DEVICE_ID` | GPU 设备号 |
+| `QZI_CONFIG` | Config file path |
+| `QZI_NATIVE_LIBRARY` | Native library path (e.g. switch to a CUDA build) |
+| `QZI_REQUIRE_REAL_BACKEND` | Set to `1` to reject the reference backend |
+| `QZI_QWEN21_DIR` / `QZI_QWEN21_LORA_DIR` | Qwen-Image 2.1 weight / LoRA directories |
+| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` | Z-Image default / Nunchaku / ControlNet weight paths |
+| `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | Per-component Z-Image overrides (BF16 / FP8 / GGUF / INT4 / INT8) |
+| `QZI_MODEL_CACHE` | Text encoding cache directory |
+| `QZI_DEVICE_ID` | GPU device index |
 | `QZI_MEMORY_PROFILE` | `auto` / `high` / `balanced` / `low` / `lowest` |
 
-## 模型权重
+## Model weights
 
-**仓库与 NuGet 包都不分发权重。** 仓库自带的 WebUI 提供 Models 面板，覆盖 WanGP 用到的全部权重（6 组 / 32 个文件，地址取自 WanGP 源码的 `https://huggingface.co/<repo>/resolve/main/<path>`）：
+**Neither the repository nor the NuGet package distributes model weights.** The bundled WebUI provides a Models panel covering the full set used by WanGP (6 groups / 32 files, URLs taken from WanGP's `https://huggingface.co/<repo>/resolve/main/<path>`):
 
-| 端点 | 作用 |
+| Endpoint | Purpose |
 | --- | --- |
-| `POST /api/models/download` | 下载；`.qzi-part` + `.qzi-etag` 配合 HTTP `Range` / `If-Range` 断点续传，校验长度后原子替换 |
+| `POST /api/models/download` | Download with HTTP `Range` / `If-Range` resume (`.qzi-part` + `.qzi-etag`), length validation and atomic replacement |
 | `POST /api/models/control` | pause / resume / reset |
-| `GET /api/models/manual` | 返回每个文件的精确地址、`curl -L -C -` 命令与配置片段 |
-| `GET` / `POST /api/models/config` | 只读预览 / 带 `{"apply":true}` 才备份并原子写回 6 个目录键，返回 `restart_required` |
+| `GET /api/models/manual` | Exact URL, `curl -L -C -` command and config snippet per file |
+| `GET` / `POST /api/models/config` | Read-only preview / atomic rewrite of the 6 directory keys (only with `{"apply":true}`), returns `restart_required` |
 
-`QZI_HF_MIRROR` 只重写固定的 Hugging Face 前缀。下载功能仅存在于 `QwenZImage.NET.WebUI`（不打包）；浏览器只能提交文件 id / variant，不能指定 URL 或目标路径。详见 [docs/WEBUI.md](docs/WEBUI.md)。
+`QZI_HF_MIRROR` rewrites only the fixed Hugging Face prefix. Downloads live only in `QwenZImage.NET.WebUI` (not packaged); the browser can submit file IDs / variants only, never URLs or target paths. See [docs/WEBUI.md](docs/WEBUI.md).
 
 ## WebUI
 
@@ -182,92 +206,80 @@ SupportsInpaint        SupportsIdentityReference SupportsLowVram
 dotnet run --project src/QwenZImage.NET.WebUI -c Release   # http://127.0.0.1:7860/
 ```
 
-ASP.NET Core Minimal API，Windows / Linux 同一套代码，提供 health、presets、串行队列、SSE 进度、画廊、取消重试、图像编辑 / ControlNet 上传、身份参考与模型下载。
+ASP.NET Core Minimal API sharing the same code on Windows and Linux: health, presets, serial queue, SSE progress, gallery, cancel / retry, edit / ControlNet upload, identity references and model downloads.
 
-出真图请用 `scripts/start-webui-cuda.ps1` / `.sh`：它会设置 `QZI_NATIVE_LIBRARY` 并开启 `QZI_REQUIRE_REAL_BACKEND=1`，加载到参考后端就直接返回 503，不会拿噪点图冒充结果。完整端点见 [docs/WEBUI.md](docs/WEBUI.md)。
+For real images use `scripts/start-webui-cuda.ps1` / `.sh`: it sets `QZI_NATIVE_LIBRARY` and `QZI_REQUIRE_REAL_BACKEND=1`, so loading the reference backend returns HTTP 503 instead of serving noise. Full endpoint reference: [docs/WEBUI.md](docs/WEBUI.md).
 
-## 参数规则
+## Parameter rules
 
-规则在 .NET 与 native 两层重复校验，避免把明显非法的请求送进分钟级模型加载。完整表格见 [docs/PARAMETERS.md](docs/PARAMETERS.md)。
+Rules are validated in both .NET and native layers, so clearly invalid requests fail before a multi-minute model load. Full tables: [docs/PARAMETERS.md](docs/PARAMETERS.md).
 
-| 范围 | 规则 |
+| Scope | Rule |
 | --- | --- |
-| Qwen21 | 宽高为 32 的倍数、`32..2048`、面积 ≤ `2048×2048`；turbo 固定 8 步 / guidance 1.0，base 为 steps 1..50 / guidance 1..20 |
-| Qwen21 LoRA | `lora` 必须是裸文件名（≤ 255 UTF-8 字节），`lora_scale ∈ [0.05, 4]` |
-| ZImage | 宽高为 16 的倍数、`16..2048`、面积 ≤ `2048×2048`；`checkpoint` 支持 `bf16` / `nunchaku` / `nunchaku-<pack>`，不支持 fp4；Turbo 固定 8 步、无 CFG 分支 |
-| 编辑 / ControlNet | 参考图与控制图为平面 RGB8（每边 ≤ 4096、总像素 ≤ `2048²`），mask 为单通道；`ControlType` 是描述性元数据，核心库不跑预处理器；`ControlScale ∈ [0.05, 2.0]`（默认 0.65） |
-| 通用 | prompt 非空且 ≤ 16384 UTF-8 字节，`flags` 必须为 0；`steps=0` / `guidance=0` / `lora_scale=0` 表示「用默认值 / 无 adapter」 |
+| Qwen21 | Width / height multiples of 32, `32..2048`, area ≤ `2048×2048`; Turbo fixed at 8 steps / guidance 1.0; Base supports steps 1..50 / guidance 1..20 |
+| Qwen21 LoRA | `lora` must be a bare file name (≤ 255 UTF-8 bytes); `lora_scale` in `[0.05, 4]` |
+| ZImage | Width / height multiples of 16, `16..2048`, area ≤ `2048×2048`; `checkpoint` supports `bf16` / `nunchaku` / `nunchaku-<pack>`; fp4 is unsupported; Turbo fixed at 8 steps with no CFG branch |
+| Edit / ControlNet | Reference and control images are planar RGB8 (≤ 4096 per side, ≤ `2048²` total pixels); masks are single-channel; `ControlType` is descriptive metadata; `ControlScale ∈ [0.05, 2.0]` (default 0.65) |
+| Common | Prompt non-empty and ≤ 16384 UTF-8 bytes; `flags` must be 0; `steps=0` / `guidance=0` / `lora_scale=0` mean "use default / no adapter" |
 
-## NuGet 包内容
+## NuGet package contents
 
-以 `QwenZImage.NET.0.4.0.nupkg` 为例：
+Using `QwenZImage.NET.0.4.0.nupkg` as an example:
 
 ```text
 ├─ lib/net10.0/QwenZImage.NET.dll
 ├─ lib/net10.0/QwenZImage.NET.xml
 ├─ runtimes/win-x64/native/QwenZImageNative.dll
 ├─ runtimes/linux-x64/native/libQwenZImageNative.so
-├─ README.md / LICENSE / THIRD_PARTY_NOTICES.md / engine/LICENSE
+├─ README.md / README.zh-CN.md / LICENSE / THIRD_PARTY_NOTICES.md / engine/LICENSE
 └─ docs/*.md
 ```
 
-核心包**零运行期三方依赖**；WebUI、预处理 ONNX 资产与模型下载器都不在包内。
+The core package has **zero runtime third-party dependencies**; the WebUI, ONNX preprocessing assets and model downloader are not included.
 
-native 库解析顺序：`QziClientOptions.NativeLibraryPath` / `QZI_NATIVE_LIBRARY` → 运行时的 `NATIVE_DLL_SEARCH_DIRECTORIES`（即 NuGet 的 `runtimes/<rid>/native/`）→ 程序集同目录及其上级 `artifacts/` → 系统默认探测。
+Native library resolution order: `QziClientOptions.NativeLibraryPath` / `QZI_NATIVE_LIBRARY` → `NATIVE_DLL_SEARCH_DIRECTORIES` (the NuGet `runtimes/<rid>/native/` layout) → assembly directory and its parent `artifacts/` → system default probing.
 
-## 从源码构建
+## Build from source
 
 ```bash
-# 参考 native（无 GPU）
+# Reference native library (no GPU)
 cmake -S native -B native/build -G Ninja -DCMAKE_BUILD_TYPE=Release && cmake --build native/build
 ctest --test-dir native/build --output-on-failure
 
-# 全量构建 + 测试 + 打包
+# Full build + tests
 dotnet build QwenZImage.NET.sln -c Release
 dotnet test  QwenZImage.NET.sln -c Release
-dotnet pack  src/QwenZImage.NET/QwenZImage.NET.csproj -c Release -o artifacts/packages
+
+# Real CUDA native library (needs CUDA Toolkit 13+, MSVC or GCC/Clang + OpenMP)
+scripts/build-native-cuda.bat    # Windows
+scripts/build-native-cuda.sh     # Linux
 ```
 
-真实 CUDA 构建用 `scripts/build-native-cuda.bat` / `.sh`：需 CUDA Toolkit 13+、MSVC 或 GCC/Clang + OpenMP，默认产出覆盖 Ampere → Blackwell 的 fat binary。打包前置条件是两个平台的 native 库都已 stage 到 `artifacts/runtimes/<rid>/native/`；缺任一平台，`QziEnsureNativeRuntimes` 会直接报错。
+The CUDA build defaults to a fat binary covering Ampere through Blackwell. `QziClientOptions.NativeLibraryPath` or `QZI_NATIVE_LIBRARY` selects a locally built library without replacing the bundled reference runtime.
 
-## 文档索引
+## What's new in 0.4.0
 
-| 文档 | 内容 |
+0.4.0 focuses on Python (Wan2GP / Diffusers) parity, CUDA inference performance and managed concurrency/safety while keeping **C ABI v1 100% binary compatible**:
+
+- **CUDA kernels and VRAM pool** — fixed the online-softmax NaN in `qzen_prefix_limited_bf16_kernel`; parallelised `prefix_limited` / `prefix_causal` / `head_rms_norm` / `rope_text` / `gqa_causal` / `text_qk_rope`; enabled CUDA `-O3`; fixed a 32 MiB `cublasLt` leak; adaptive WDDM pool release threshold (`QZEN_GPU_POOL_RELEASE_MIB`).
+- **Qwen-Image 2.1 parity and speed** — default text-tower front/back truncation (`drop_idx = 14`, `QZEN_Q21_POST_DROP`), 36-layer RAM-resident text cache (`QZEN_TEXT_RAM_CACHE`), fixed multi-reference identity conditioning, multi-image `cu_seqlens` segmented attention, GPU 3D→1D RoPE residue, Base CFG + identity crashes, CFG norm rescaling (`QZEN_Q21_CFG_NORM`), Red Canvas margin/step alignment, arbitrary-rank LoRA, `img_mlp.*` merging and fused VAE `rms_norm_silu`.
+- **Z-Image and quantized loaders** — fixed the `hidden_states[-2]` text-layer offset, asymmetric encoder downsampling padding `(0,1,0,1)`, full FP8 E4M3 range with 128×128 block scaling, GGUF Q4_0/Q4_1/Q5_0/Q5_1 offset overrides plus Q2_K/Q3_K; stream-ordered async modulation upload (264 sync stalls removed per image), cached VAE, text-encoder reuse across `bf16 ↔ nunchaku` switches, OpenMP Nunchaku packing.
+- **SDK / queue** — mid-step cooperative cancellation for Qwen-Image 2.1 and Z-Image; startup resolves the default `memory_profile` from live VRAM; complete config chain for the four Z-Image per-component overrides; `QziGenerationQueue` uses an immutable snapshot under lock, bounded channel and event-driven `WaitForIdleAsync`; `QziRasterImage` uses `ArrayPool` and supports palette (`PLTE`/`tRNS`) and 16-bit PNG; `qzi_png` uses streaming CRC32 with a thread-safe table.
+- **WebUI security and preprocessing** — local file paths for `identity_refs` are blocked by default (base64 / data URLs only; opt in with `QZI_WEBUI_ALLOW_LOCAL_PATHS=1`), state-changing `GET /api/unload` removed (POST only), sanitised 500 responses, `WebUiConfig` preserved `memory_profile`, downloader resets stale fragments on HTTP 416, DWPose RGB→BGR and empty-pose fixes plus hand/face keypoints.
+
+0.3.x added the full Qwen3-VL vision tower for identity reference, true low-VRAM block swap and per-component Z-Image overrides.
+
+## Documentation
+
+| Document | Contents |
 | --- | --- |
-| [docs/PARAMETERS.md](docs/PARAMETERS.md) | 参数、默认值与校验规则 |
-| [docs/NATIVE_ABI.md](docs/NATIVE_ABI.md) | C ABI v1、结构体布局与能力位 |
-| [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md) | 真实引擎接入与自定义 backend |
-| [docs/WEBUI.md](docs/WEBUI.md) | WebUI 端点、预处理与模型下载 |
-| [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md) | 0.4.0 全面审核、一致性修复与性能优化方案 |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Release performance benchmark report: latency, phases, resources, quality |
+| [docs/PARAMETERS.md](docs/PARAMETERS.md) | Parameters, defaults and validation rules |
+| [docs/NATIVE_ABI.md](docs/NATIVE_ABI.md) | C ABI v1, struct layouts and capability bits |
+| [docs/ENGINE_INTEGRATION.md](docs/ENGINE_INTEGRATION.md) | Real engine integration and custom backends |
+| [docs/WEBUI.md](docs/WEBUI.md) | WebUI endpoints, preprocessing and model downloads |
+| [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md) | Full 0.4.0 audit, parity fixes and performance optimisation plan |
 
-## 发布
+## License
 
-发布走 **NuGet Trusted Publishing**：`.github/workflows/release.yml` 在 `v*` tag 上触发（或手动 dispatch），用 GitHub OIDC token 换短期 API key，仓库不保存长期 `NUGET_API_KEY`。版本以 `v<version>` tag 为准（tag 会覆盖 csproj 里的 `<Version>` 作为打包版本）。已发布版本：`0.1.0`、`0.2.0`、`0.2.1`、`0.3.0`、`0.3.1`、`0.4.0`。
-
-从源码发版：
-
-```bash
-# 1. 本地先验证（参考后端，无需 GPU）
-dotnet build QwenZImage.NET.sln -c Release
-dotnet test  QwenZImage.NET.sln -c Release --no-build
-
-# 2. 提升 csproj <Version>，提交后打 tag 推送，CI 自动打包发布
-git tag v0.4.0 && git push origin v0.4.0
-```
-
-### 发布包真机验证
-
-NuGet 包内是**参考后端**（确定性噪点），真图验证需另建 CUDA native 并让包 API 指向它。`tools/PublishedPackageSmokeTest` 是一个**独立控制台项目**：只有 `PackageReference`，没有对仓库源码的 `ProjectReference`，因此加载的就是 nuget.org 上刚发布的 DLL。
-
-```bash
-# 先编译真实后端：scripts/build-native-cuda.bat 89（按 GPU 架构调整）
-dotnet run --project tools/PublishedPackageSmokeTest -c Release -- \
-  --native artifacts/native/Windows-AMD64-cuda/QwenZImageNative.dll \
-  --out artifacts/published-smoke
-```
-
-程序设置 `QZI_REQUIRE_REAL_BACKEND=1`（WebUI 的同名约定）并显式检查 `GetHealth().IsReferenceBackend`，一旦加载到噪点后端立即失败；它读取 `QwenZImage.config.json` 中的本地权重，依次验证 Z-Image 文生图、Qwen-Image 2.1 文生图、身份参考以及 `low` profile 的逐块换入换出（同 prompt / seed 与 `high` 输出 SHA-256 对比），全部通过才返回 0。
-
-## 许可与声明
-
-MIT，见 [LICENSE](LICENSE)。`engine/` 下的真实推理引擎来自 MIT 许可的上游项目，许可与来源见 [engine/UPSTREAM.md](engine/UPSTREAM.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。本项目**不包含任何模型权重、不包含 Go 代码、不包含上游 HTTP 服务/CLI**；模型名称与商标归各自权利人所有。
+MIT, see [LICENSE](LICENSE). The real inference engine under `engine/` comes from MIT-licensed upstream projects; see [engine/UPSTREAM.md](engine/UPSTREAM.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). This project **does not include model weights, Go code, or the upstream HTTP service/CLI**; model names and trademarks belong to their respective owners.

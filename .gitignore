@@ -44,6 +44,7 @@ artifacts/*
 .idea/
 .DS_Store
 .workbuddy-ai/
+.workbuddy/
 Thumbs.db
 
 # Generated sample images

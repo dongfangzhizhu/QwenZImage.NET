@@ -14,6 +14,8 @@ rem much faster to compile for local development.
 rem
 rem Requires: CUDA toolkit (nvcc), a MSVC toolchain supported by that CUDA
 rem version, CMake >= 3.20 and Ninja. Model weights are NOT needed to build.
+rem When a VS install carries several toolsets, set QZI_VCVARS_VER (for example
+rem 14.44) to forward -vcvars_ver to vcvars64.bat and pin a compatible one.
 rem
 rem Everything runs inside this one cmd process because vcvars64.bat sets
 rem INCLUDE/LIB/PATH in the process environment; CMake and nvcc must inherit
@@ -68,7 +70,12 @@ if not defined VCVARS (
 )
 
 echo ==^> MSVC environment: !VCVARS!
-call "!VCVARS!"
+if defined QZI_VCVARS_VER (
+  echo ==^> pinning MSVC toolset -vcvars_ver=!QZI_VCVARS_VER!
+  call "!VCVARS!" -vcvars_ver=!QZI_VCVARS_VER!
+) else (
+  call "!VCVARS!"
+)
 if errorlevel 1 (
   echo [QwenZImageNative] vcvars64.bat failed. 1>&2
   exit /b 1

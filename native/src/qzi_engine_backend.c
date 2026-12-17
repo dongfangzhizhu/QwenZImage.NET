@@ -574,6 +574,16 @@ static int zimage_progress_ex(uint32_t step, uint32_t steps, void *opaque)
 
 static void release_zimage(qzen_state *s)
 {
+    /* The Union 2.1 control blocks hold GPU tensors that belong to the DiT
+     * pipeline's GPU context (uploaded by qzen_zpipe_control_prepare). They
+     * must be released while that context is still alive: freeing the
+     * pipeline first leaves the control tensors pointing at a destroyed
+     * qzen_gpu, and freeing them afterwards dereferences freed memory. */
+    if (s->z_control) {
+        qzen_zimage_control_free(s->z_control);
+        s->z_control = NULL;
+    }
+    s->z_control_pipe = NULL;
     if (s->zpipe) {
         if (s->z_text_resident) qzen_zpipe_release_text(s->zpipe);
         qzen_zpipe_free(s->zpipe);
@@ -582,11 +592,6 @@ static void release_zimage(qzen_state *s)
     s->z_text_resident = 0;
     s->z_pack = 0;
     s->z_pack_id[0] = '\0';
-    if (s->z_control) {
-        qzen_zimage_control_free(s->z_control);
-        s->z_control = NULL;
-    }
-    s->z_control_pipe = NULL;
     if (s->z_vae_model) {
         qzen_zvae_free(s->z_vae_model);
         s->z_vae_model = NULL;
