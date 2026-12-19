@@ -374,9 +374,9 @@ public static class RequestMapper
             Height = common.Height,
             Seed = common.Seed,
             Checkpoint = common.Checkpoint,
-            // Pinning LoRA fields lets the validator reject them with the
-            // actionable "plain text-to-image only" message instead of
-            // silently dropping the requested adapter.
+            // LoRA on ControlNet requires the eighth additive ABI v1
+            // increment; the capability gate in /api/jobs rejects it with a
+            // 400 when the loaded library lacks the combined export.
             Lora = common.Lora,
             LoraScale = common.LoraScale,
             ControlImage = raster,
@@ -422,7 +422,8 @@ public static class RequestMapper
             Height = common.Height,
             Seed = common.Seed,
             Checkpoint = common.Checkpoint,
-            // Same as MapZImageControl: rejected by the validator, not dropped.
+            // Same as MapZImageControl: forwarded to the combined
+            // inpaint + LoRA entry point, gated by the capability check.
             Lora = common.Lora,
             LoraScale = common.LoraScale,
             ControlImage = control,

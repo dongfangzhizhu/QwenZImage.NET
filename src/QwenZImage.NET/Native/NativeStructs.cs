@@ -114,10 +114,10 @@ internal unsafe struct QziZImageControlRequest
 /// <summary>
 /// Additive ABI v1 Z-Image LoRA request (seventh increment): the ordinary
 /// zimage request followed by the bare LoRA file name, its strength and
-/// reserved flags. Plain text-to-image only (ControlNet / inpaint reject it).
-/// Field order and packing must match <c>qzi_zimage_lora_request</c> in
-/// native/include/qzi.h; <see cref="AbiGuard"/> verifies sizeof() against
-/// qzi_zimage_lora_layout().
+/// reserved flags. ControlNet / inpaint combinations use the eighth-increment
+/// structs below. Field order and packing must match
+/// <c>qzi_zimage_lora_request</c> in native/include/qzi.h;
+/// <see cref="AbiGuard"/> verifies sizeof() against qzi_zimage_lora_layout().
 /// </summary>
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct QziZImageLoraRequest
@@ -143,6 +143,39 @@ internal unsafe struct QziZImageInpaintRequest
     public IntPtr Mask;
     public uint MaskWidth;
     public uint MaskHeight;
+    public uint Flags;
+}
+
+/// <summary>
+/// Eighth additive ABI v1 request: the ordinary Z-Image ControlNet Union
+/// request followed by the bare LoRA file name, its strength and reserved
+/// flags. Field order and packing must match
+/// <c>qzi_zimage_control_lora_request</c> in native/include/qzi.h;
+/// <see cref="AbiGuard"/> verifies sizeof() against
+/// qzi_zimage_control_lora_layout().
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QziZImageControlLoraRequest
+{
+    public QziZImageControlRequest Base;
+    public byte* Lora;
+    public float LoraScale;
+    public uint Flags;
+}
+
+/// <summary>
+/// Eighth additive ABI v1 request: the ordinary Z-Image inpaint request
+/// followed by the bare LoRA file name, its strength and reserved flags. Field
+/// order and packing must match <c>qzi_zimage_inpaint_lora_request</c> in
+/// native/include/qzi.h; <see cref="AbiGuard"/> verifies sizeof() against
+/// qzi_zimage_inpaint_lora_layout().
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QziZImageInpaintLoraRequest
+{
+    public QziZImageInpaintRequest Base;
+    public byte* Lora;
+    public float LoraScale;
     public uint Flags;
 }
 

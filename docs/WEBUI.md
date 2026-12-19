@@ -199,7 +199,7 @@ unchanged.
 | `--models <path>` | — | Override both model pack directories (`qwen21_dir` / `zimage_dir`) |
 | `QZI_MODEL_DIR` | from config | `QziClientOptions.Qwen21Directory` / `ZImageDirectory` |
 | `QZI_QWEN21_DIR` / `QZI_ZIMAGE_DIR` | from config | Per-model directory overrides |
-| `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_LORA_DIR` | from config | Pack directories for LoRA / Nunchaku weights. Read by both `QziConfig` and the native config loader; code-level `QziClientOptions` values are scoped through these variables during engine creation so the engine sees them. `QZI_ZIMAGE_LORA_DIR` feeds the seventh ABI increment (Z-Image LoRA on plain t2i) |
+| `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_LORA_DIR` | from config | Pack directories for LoRA / Nunchaku weights. Read by both `QziConfig` and the native config loader; code-level `QziClientOptions` values are scoped through these variables during engine creation so the engine sees them. `QZI_ZIMAGE_LORA_DIR` feeds the seventh ABI increment (Z-Image LoRA on plain t2i) and the eighth (ControlNet / inpaint + LoRA) |
 | `QZI_ZIMAGE_CONTROL_DIR` | from config | `zimage_control_dir`: path to the Z-Image Turbo Fun ControlNet Union 2.1 `.safetensors`. Only needed for `zimage-control` jobs; missing → `QZI_ERR_NOT_CONFIGURED` |
 | `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | from config | Component-level overrides for Z-Image DiT / VAE / text encoder / tokenizer. Each accepts a file or directory; paths win over the `Checkpoint`-derived pack layout. Use the tokenizer override when the text encoder is a single FP8/GGUF file. See [PARAMETERS.md](PARAMETERS.md) |
 | `QZI_MODEL_CACHE` | from config | Text-encoder cache directory |
@@ -232,7 +232,7 @@ Go WebUI wire format. Errors use `{"error": "...", "detail": "..."}`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/health` | WebUI + native engine status, `transport`, `config_path`, output/model dirs, uptime, `supports_image_editing`, `supports_controlnet`, `supports_advanced_editing`, `supports_inpaint`, `supports_identity_reference`, `supports_low_vram`, `supports_zimage_lora`, `engine.memory_profile` / `pool_release_mib` / `reference_encode_cap` / `free_vram_mib` / `total_vram_mib` and the `preprocessing` capability block |
+| `GET` | `/api/health` | WebUI + native engine status, `transport`, `config_path`, output/model dirs, uptime, `supports_image_editing`, `supports_controlnet`, `supports_advanced_editing`, `supports_inpaint`, `supports_identity_reference`, `supports_low_vram`, `supports_zimage_lora`, `supports_zimage_lora_control`, `engine.memory_profile` / `pool_release_mib` / `reference_encode_cap` / `free_vram_mib` / `total_vram_mib` and the `preprocessing` capability block |
 | `POST` | `/api/memory-profile` | `{"profile":"auto|high|balanced|low|lowest"}` — switch the low-VRAM budget at runtime; returns the resolved plan. `400` on an unsupported library, invalid profile or busy engine |
 | `GET` | `/api/preprocess` | `{"available":true,"modes":[...],"learned":{...}}` — available guide operators and discovered WanGP ONNX assets |
 | `POST` | `/api/preprocess` | Turn an uploaded photo into a ControlNet guide PNG (see [Guide preprocessing](#guide-preprocessing-getpost-apipreprocess)) |
@@ -469,18 +469,23 @@ environment variable that would override the new file values) and
 (aliases `qwen21_edit`, `qwen-image-edit`), `qwen21-identity` (aliases
 `qwen21-identity-ref`, `qwen21-identity-refs`, `identity-ref`,
 `qwen-image-identity`), `zimage`
-(aliases `z-image`, `z_image`) or `zimage-control`
-(aliases `zimage_control`, `z-image-control`). Qwen21 adds `tier` (`turbo`/`base`);
+(aliases `z-image`, `z_image`), `zimage-control`
+(aliases `zimage_control`, `z-image-control`) or `zimage-inpaint`
+(aliases `zimage_inpaint`, `z-image-inpaint`). Qwen21 adds `tier` (`turbo`/`base`);
 `lora` and `lora_scale` are valid on **both** tiers, while `steps`,
 `guidance` and `negative_prompt` are `base` only. The browser form keeps the
 LoRA fields enabled for both tiers and sends them outside the base-only branch;
 changing the adapter or its scale reloads the DiT.
-Z-Image adds `checkpoint` (`bf16`, `nunchaku`, `nunchaku-r<rank>`) and, on
-plain `zimage` text-to-image only, `lora` / `lora_scale` (seventh ABI
-increment). `zimage-control` and `zimage-inpaint` **reject** a LoRA in
-`RequestMapper` (400, never silently dropped). The browser form shows the
-LoRA fields for plain `zimage` only when `/api/health` reports
-`supports_zimage_lora: true`.
+Z-Image adds `checkpoint` (`bf16`, `nunchaku`, `nunchaku-r<rank>`) and
+`lora` / `lora_scale` on plain `zimage` text-to-image (seventh ABI
+increment) as well as on `zimage-control` and `zimage-inpaint` (eighth ABI
+increment, `supports_zimage_lora_control`). `RequestMapper` passes the LoRA
+through for all three models; when the loaded native library lacks the
+required entry the job is rejected with `400` (`ZImageLoraControlUnavailable`,
+never silently dropped). The browser form shows the LoRA fields for plain
+`zimage` only when `/api/health` reports `supports_zimage_lora: true`, and
+for `zimage-control` / `zimage-inpaint` only when it reports
+`supports_zimage_lora_control: true`.
 The full validation rules are in [PARAMETERS.md](PARAMETERS.md); invalid
 envelopes fail with `400` **before** any native model loading.
 
@@ -745,8 +750,9 @@ do not close idle connections. `EventSource` reconnects automatically.
   LoRA + LoRA scale stay enabled on **both** `turbo` and `base` (matching the
   library and C ABI); only steps / guidance / negative prompt are base-only.
   For the Z-Image family the LoRA fields are visible on plain `zimage` only
-  when `/api/health` reports `supports_zimage_lora: true`, and hidden for
-  `zimage-control` / `zimage-inpaint` (adapters are text-to-image only).
+  when `/api/health` reports `supports_zimage_lora: true`, and on
+  `zimage-control` / `zimage-inpaint` only when it reports
+  `supports_zimage_lora_control: true` (eighth ABI increment).
 - Live job table with state badge, progress bar, elapsed time, cancel / retry.
 - Output gallery with lazy thumbnails, multi-select, batch delete, "Undo
   delete" (restore), lightbox, and direct link to the original PNG.

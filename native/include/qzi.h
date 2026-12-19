@@ -78,6 +78,13 @@ extern "C" {
  * resolved inside zimage_lora_dir is merged into the resident DiT before
  * denoising; works for BF16 / Quanto / Nunchaku packed checkpoints. */
 #define QZI_FEATURE_ZIMAGE_LORA 0x40u
+/* Z-Image LoRA combined with ControlNet / inpaint (eighth additive increment).
+ * The same zimage_lora_dir adapter is merged into the resident DiT and the
+ * ControlNet Union hint is injected in the same generation; works for BF16 /
+ * Quanto and Nunchaku packed checkpoints. Both new entry points
+ * (qzi_generate_zimage_control_lora / qzi_generate_zimage_inpaint_lora) are
+ * covered by this single bit. */
+#define QZI_FEATURE_ZIMAGE_LORA_CONTROL 0x80u
 
 /* WanGP accepts at most 10 ordered reference images. */
 #define QZI_MAX_IDENTITY_REFS 10u
@@ -355,6 +362,38 @@ typedef struct qzi_zimage_inpaint_request {
     uint32_t           flags;             /* reserved, must be 0 */
 } qzi_zimage_inpaint_request;
 
+/* Z-Image ControlNet + LoRA, the EIGHTH additive ABI v1 increment. The
+ * ordinary ControlNet request is the first member, followed by the same LoRA
+ * fields as qzi_zimage_lora_request (`lora`, `lora_scale`, `flags`). Probe
+ * QZI_FEATURE_ZIMAGE_LORA_CONTROL, qzi_zimage_control_lora_layout() and
+ * qzi_generate_zimage_control_lora() before calling.
+ *
+ * The adapter is resolved inside `zimage_lora_dir` and merged into the
+ * resident DiT exactly like the plain t2i LoRA path; the ControlNet Union hint
+ * is injected in the same generation. `lora_scale` follows the same rules:
+ * 0.0f is the "engine default 1.0" sentinel, any other value must be finite
+ * and lie in [0.05, 4]; a nonzero scale without `lora` is rejected. An empty
+ * (NULL or "") `lora` keeps the historical ControlNet bytes unchanged. */
+typedef struct qzi_zimage_control_lora_request {
+    qzi_zimage_control_request base;    /* the ordinary ControlNet request */
+    const char                *lora;    /* NULL or a bare adapter file name */
+    float                      lora_scale; /* 0 sentinel, else 0.05..4 */
+    uint32_t                   flags;   /* reserved, must be 0 */
+} qzi_zimage_control_lora_request;
+
+/* Z-Image Union 2.x inpaint + LoRA, additive in ABI v1 in exactly the same
+ * way as the increments above: the ordinary inpaint request is the first
+ * member, followed by the LoRA fields. Probe
+ * QZI_FEATURE_ZIMAGE_LORA_CONTROL, qzi_zimage_inpaint_lora_layout() and
+ * qzi_generate_zimage_inpaint_lora() before calling. All adapter rules match
+ * qzi_zimage_control_lora_request. */
+typedef struct qzi_zimage_inpaint_lora_request {
+    qzi_zimage_inpaint_request base;    /* the ordinary inpaint request */
+    const char                *lora;    /* NULL or a bare adapter file name */
+    float                      lora_scale; /* 0 sentinel, else 0.05..4 */
+    uint32_t                   flags;   /* reserved, must be 0 */
+} qzi_zimage_inpaint_lora_request;
+
 /* Qwen-Image 2.1 IDENTITY REFERENCE, additive in ABI v1 exactly like the four
  * increments above: qzi_qwen21_request and every existing export keep their
  * layout, and the new request embeds the ordinary t2i request as its first
@@ -518,6 +557,10 @@ QZI_API size_t      qzi_qwen21_identity_ref_layout(void);
 QZI_API size_t      qzi_memory_plan_layout(void);
 /* sizeof(qzi_zimage_lora_request); seventh additive increment (Z-Image LoRA). */
 QZI_API size_t      qzi_zimage_lora_layout(void);
+/* sizeof(qzi_zimage_control_lora_request) / sizeof(qzi_zimage_inpaint_lora_request);
+ * eighth additive increment (Z-Image ControlNet / inpaint + LoRA). */
+QZI_API size_t      qzi_zimage_control_lora_layout(void);
+QZI_API size_t      qzi_zimage_inpaint_lora_layout(void);
 
 /* Reports sizeof() for the six POD structs above. Used by the managed wrapper
  * to fail fast on a struct-packing mismatch instead of corrupting memory. */
@@ -606,6 +649,26 @@ QZI_API qzi_status  qzi_generate_zimage_inpaint(qzi_engine *engine,
                                                 const qzi_callbacks *callbacks,
                                                 qzi_image *out_image,
                                                 char *error, size_t error_cap);
+
+/* Z-Image ControlNet / inpaint combined with a LoRA adapter (eighth additive
+ * ABI v1 increment). Same single-flight, progress, cancellation and
+ * buffer-ownership rules as qzi_generate_zimage_control() /
+ * qzi_generate_zimage_inpaint(). Returns QZI_ERR_UNSUPPORTED when the
+ * registered backend lacks the matching combined slot. The adapter is resolved
+ * inside `zimage_lora_dir`; a bad name / missing directory / missing file
+ * fails before any multi-GB weight load. */
+QZI_API qzi_status  qzi_generate_zimage_control_lora(
+                                    qzi_engine *engine,
+                                    const qzi_zimage_control_lora_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap);
+QZI_API qzi_status  qzi_generate_zimage_inpaint_lora(
+                                    qzi_engine *engine,
+                                    const qzi_zimage_inpaint_lora_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap);
 
 /* Qwen-Image 2.1 identity-reference generation (WanGP image_refs / "I" mode).
  * Same single-flight, progress, cancellation and buffer-ownership rules as

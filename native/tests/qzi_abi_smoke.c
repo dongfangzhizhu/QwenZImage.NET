@@ -1148,6 +1148,307 @@ static void check_zimage_lora_generation(qzi_engine *engine,
     qzi_image_release(engine, &w);
 }
 
+/* Z-Image ControlNet / inpaint + LoRA is the EIGHTH additive ABI v1 increment.
+ * The embedded ControlNet / inpaint request is validated first, then the same
+ * adapter rules as the seventh increment apply. All of these are rejected in
+ * qzi.c before the vtable is called, so they run on both backends without
+ * model weights. Returns the number of rejected requests. */
+static int check_zimage_lora_control_validation(qzi_engine *engine,
+                                                const qzi_zimage_request *base,
+                                                char *error, size_t error_cap)
+{
+    static uint8_t rgb[3 * 64 * 64];
+    static uint8_t mask[64 * 64];
+    static char long_name[QZI_LORA_NAME_MAX + 2];
+    qzi_zimage_control_request c;
+    qzi_zimage_inpaint_request p;
+    qzi_zimage_control_lora_request cl;
+    qzi_zimage_inpaint_lora_request pl;
+    qzi_image image;
+    int rejected = 0;
+
+    memset(&image, 0, sizeof(image));
+    memset(rgb, 0x22, sizeof(rgb));
+    memset(mask, 255, sizeof(mask));
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    memset(&c, 0, sizeof(c));
+    c.base = *base;
+    c.control_rgb = rgb;
+    c.control_width = 64;
+    c.control_height = 64;
+    c.control_type = "pose";
+    c.control_scale = 0.65f;
+    memset(&p, 0, sizeof(p));
+    p.base = c;
+    p.mask = mask;
+    p.mask_width = 64;
+    p.mask_height = 64;
+
+#define EXPECT_LORA_CONTROL_INVALID(call, label) do {                  \
+    if ((call) != QZI_ERR_INVALID_ARGUMENT) {                          \
+        fprintf(stderr, "FAIL: control-lora validation %s (%s)\n",     \
+                label, error[0] ? error : "no error");                 \
+        failures++;                                                    \
+    }                                                                  \
+    rejected++;                                                        \
+} while (0)
+
+    /* ---- control + LoRA ---- */
+    memset(&cl, 0, sizeof(cl));
+    cl.base = c;
+    cl.lora = "nf2-dedistill-lora.safetensors";
+    cl.lora_scale = 1.0f;
+
+    cl.lora = "../escape.safetensors";
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora path escape");
+    cl.lora = "a\\b.safetensors";
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora backslash");
+    cl.lora = long_name;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora overlong name");
+    cl.lora = NULL;
+    cl.lora_scale = 2.0f;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora scale without adapter");
+    cl.lora = "a.safetensors";
+    cl.lora_scale = 5.0f;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora scale upper bound");
+    cl.lora_scale = 1.0f;
+    cl.flags = 1;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora reserved flags");
+    cl.flags = 0;
+    cl.base.control_rgb = NULL;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora inherited control image");
+    cl.base.control_rgb = rgb;
+    cl.base.control_scale = 0.01f;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_control_lora(engine, &cl, NULL, &image, error, error_cap),
+        "control lora inherited control scale");
+    if (qzi_generate_zimage_control_lora(engine, NULL, NULL, &image, error,
+                                         error_cap) != QZI_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "FAIL: control-lora validation NULL request (%s)\n",
+                error[0] ? error : "no error");
+        failures++;
+    }
+    rejected++;
+
+    /* ---- inpaint + LoRA ---- */
+    memset(&pl, 0, sizeof(pl));
+    pl.base = p;
+    pl.lora = "nf2-dedistill-lora.safetensors";
+    pl.lora_scale = 1.0f;
+
+    pl.lora = "../escape.safetensors";
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image, error, error_cap),
+        "inpaint lora path escape");
+    pl.lora = NULL;
+    pl.lora_scale = 1.0f;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image, error, error_cap),
+        "inpaint lora scale without adapter");
+    pl.lora = "a.safetensors";
+    pl.lora_scale = 4.01f;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image, error, error_cap),
+        "inpaint lora scale upper bound");
+    pl.lora_scale = 1.0f;
+    pl.flags = 1;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image, error, error_cap),
+        "inpaint lora reserved flags");
+    pl.flags = 0;
+    pl.base.mask = NULL;
+    EXPECT_LORA_CONTROL_INVALID(
+        qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image, error, error_cap),
+        "inpaint lora inherited mask");
+    pl.base.mask = mask;
+    if (qzi_generate_zimage_inpaint_lora(engine, NULL, NULL, &image, error,
+                                         error_cap) != QZI_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "FAIL: inpaint-lora validation NULL request (%s)\n",
+                error[0] ? error : "no error");
+        failures++;
+    }
+    rejected++;
+
+#undef EXPECT_LORA_CONTROL_INVALID
+    return rejected;
+}
+
+/* With the deterministic backend a combined ControlNet / inpaint + LoRA
+ * request must be observable in the bytes: it differs from its no-adapter
+ * twin, the adapter strength changes the result, repeating the same request is
+ * byte-identical, and clearing the adapter restores the historical bytes. */
+static void check_control_lora_generation(qzi_engine *engine,
+                                          const qzi_zimage_request *base,
+                                          char *error, size_t error_cap)
+{
+    static uint8_t rgb[3 * 64 * 64];
+    qzi_zimage_control_request c;
+    qzi_zimage_control_lora_request cl;
+    qzi_callbacks callbacks;
+    qzi_image p, x, y, z, w;
+    qzi_status status;
+
+    memset(&p, 0, sizeof(p)); memset(&x, 0, sizeof(x));
+    memset(&y, 0, sizeof(y)); memset(&z, 0, sizeof(z));
+    memset(&w, 0, sizeof(w));
+    memset(&callbacks, 0, sizeof(callbacks));
+    memset(rgb, 0x22, sizeof(rgb));
+    memset(&c, 0, sizeof(c));
+    c.base = *base;
+    c.control_rgb = rgb;
+    c.control_width = 64;
+    c.control_height = 64;
+    c.control_type = "pose";
+    c.control_scale = 0.65f;
+    memset(&cl, 0, sizeof(cl));
+    cl.base = c;
+    cl.lora = "nf2-dedistill-lora.safetensors";
+    cl.lora_scale = 0.0f;   /* ABI default -> effective 1.0 */
+    callbacks.progress = on_progress;
+
+    status = qzi_generate_zimage_control(engine, &c, NULL, &p, error, error_cap);
+    CHECK(status == QZI_OK, "control-lora baseline control generate");
+
+    image_encode_seen = 0;
+    model_load_seen = 0;
+    status = qzi_generate_zimage_control_lora(engine, &cl, &callbacks, &x, error,
+                                              error_cap);
+    CHECK(status == QZI_OK, "control+lora generate");
+    if (status != QZI_OK) fprintf(stderr, "  control+lora error: %s\n", error);
+    CHECK(is_png(&x), "control+lora png signature");
+    CHECK(x.width == 64 && x.height == 64, "control+lora dimensions");
+    CHECK(status != QZI_OK ||
+          (p.size == x.size && memcmp(p.data, x.data, p.size) != 0),
+          "control+lora differs from plain ControlNet");
+    CHECK(image_encode_seen == 2, "control+lora reports image encode phase");
+    CHECK(model_load_seen == 1, "control+lora adapter switch emits model load phase");
+
+    status = qzi_generate_zimage_control_lora(engine, &cl, NULL, &y, error, error_cap);
+    CHECK(status == QZI_OK, "control+lora repeat generate");
+    CHECK(status != QZI_OK ||
+          (x.size == y.size && memcmp(x.data, y.data, x.size) == 0),
+          "identical control+lora request is byte-identical");
+
+    cl.lora_scale = 2.0f;
+    model_load_seen = 0;
+    status = qzi_generate_zimage_control_lora(engine, &cl, &callbacks, &z, error,
+                                              error_cap);
+    CHECK(status == QZI_OK, "control+lora scale generate");
+    CHECK(status != QZI_OK ||
+          (x.size == z.size && memcmp(x.data, z.data, x.size) != 0),
+          "control+lora scale changes output bytes");
+    CHECK(model_load_seen == 1, "control+lora scale change emits model load phase");
+
+    cl.lora = NULL;
+    cl.lora_scale = 0.0f;
+    status = qzi_generate_zimage_control_lora(engine, &cl, NULL, &w, error, error_cap);
+    CHECK(status == QZI_OK, "control+lora cleared generate");
+    CHECK(status != QZI_OK ||
+          (p.size == w.size && memcmp(p.data, w.data, p.size) == 0),
+          "clearing the adapter restores plain ControlNet bytes");
+
+    qzi_image_release(engine, &p);
+    qzi_image_release(engine, &x);
+    qzi_image_release(engine, &y);
+    qzi_image_release(engine, &z);
+    qzi_image_release(engine, &w);
+}
+
+static void check_inpaint_lora_generation(qzi_engine *engine,
+                                          const qzi_zimage_request *base,
+                                          char *error, size_t error_cap)
+{
+    static uint8_t rgb[3 * 64 * 64];
+    static uint8_t mask[64 * 64];
+    qzi_zimage_inpaint_request p;
+    qzi_zimage_inpaint_lora_request pl;
+    qzi_callbacks callbacks;
+    qzi_image a, x, y, z, w;
+    qzi_status status;
+
+    memset(&a, 0, sizeof(a)); memset(&x, 0, sizeof(x));
+    memset(&y, 0, sizeof(y)); memset(&z, 0, sizeof(z));
+    memset(&w, 0, sizeof(w));
+    memset(&callbacks, 0, sizeof(callbacks));
+    memset(rgb, 0x22, sizeof(rgb));
+    memset(mask, 255, sizeof(mask));
+    memset(&p, 0, sizeof(p));
+    p.base.base = *base;
+    p.base.control_rgb = rgb;
+    p.base.control_width = 64;
+    p.base.control_height = 64;
+    p.base.control_type = "pose";
+    p.base.control_scale = 0.65f;
+    p.mask = mask;
+    p.mask_width = 64;
+    p.mask_height = 64;
+    memset(&pl, 0, sizeof(pl));
+    pl.base = p;
+    pl.lora = "nf2-dedistill-lora.safetensors";
+    pl.lora_scale = 1.0f;
+    callbacks.progress = on_progress;
+
+    status = qzi_generate_zimage_inpaint(engine, &p, NULL, &a, error, error_cap);
+    CHECK(status == QZI_OK, "inpaint-lora baseline inpaint generate");
+
+    image_encode_seen = 0;
+    model_load_seen = 0;
+    status = qzi_generate_zimage_inpaint_lora(engine, &pl, &callbacks, &x, error,
+                                              error_cap);
+    CHECK(status == QZI_OK, "inpaint+lora generate");
+    if (status != QZI_OK) fprintf(stderr, "  inpaint+lora error: %s\n", error);
+    CHECK(is_png(&x), "inpaint+lora png signature");
+    CHECK(status != QZI_OK ||
+          (a.size == x.size && memcmp(a.data, x.data, a.size) != 0),
+          "inpaint+lora differs from plain inpaint");
+    CHECK(image_encode_seen == 4,
+          "inpaint+lora reports two VAE encode stages");
+    CHECK(model_load_seen == 1, "inpaint+lora adapter switch emits model load phase");
+
+    status = qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &y, error, error_cap);
+    CHECK(status == QZI_OK, "inpaint+lora repeat generate");
+    CHECK(status != QZI_OK ||
+          (x.size == y.size && memcmp(x.data, y.data, x.size) == 0),
+          "identical inpaint+lora request is byte-identical");
+
+    memset(mask, 0, sizeof(mask));
+    status = qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &z, error, error_cap);
+    CHECK(status == QZI_OK, "inpaint+lora different mask generate");
+    CHECK(status != QZI_OK ||
+          (x.size == z.size && memcmp(x.data, z.data, x.size) != 0),
+          "mask content still changes inpaint+lora output bytes");
+
+    memset(mask, 255, sizeof(mask));
+    pl.lora = NULL;
+    pl.lora_scale = 0.0f;
+    status = qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &w, error, error_cap);
+    CHECK(status == QZI_OK, "inpaint+lora cleared generate");
+    CHECK(status != QZI_OK ||
+          (a.size == w.size && memcmp(a.data, w.data, a.size) == 0),
+          "clearing the adapter restores plain inpaint bytes");
+
+    qzi_image_release(engine, &a);
+    qzi_image_release(engine, &x);
+    qzi_image_release(engine, &y);
+    qzi_image_release(engine, &z);
+    qzi_image_release(engine, &w);
+}
+
 /* A backend built against the pre-edit qzi_backend.h has no edit slot.
  * Registering one must keep text-to-image intact, and the additive edit entry
  * point must answer QZI_ERR_UNSUPPORTED instead of calling a NULL pointer.
@@ -1215,6 +1516,8 @@ static void check_legacy_backend(const qzi_engine_config *config,
     qzi_qwen21_identity_ref_request id;
     qzi_zimage_request z;
     qzi_zimage_lora_request lr;
+    qzi_zimage_control_lora_request cl;
+    qzi_zimage_inpaint_lora_request pl;
     qzi_image image;
     qzi_engine *engine = NULL;
     qzi_status status;
@@ -1228,6 +1531,8 @@ static void check_legacy_backend(const qzi_engine_config *config,
     memset(&id, 0, sizeof(id));
     memset(&z, 0, sizeof(z));
     memset(&lr, 0, sizeof(lr));
+    memset(&cl, 0, sizeof(cl));
+    memset(&pl, 0, sizeof(pl));
     memset(&image, 0, sizeof(image));
     memset(rgb, 0x33, sizeof(rgb));
     memset(mask, 255, sizeof(mask));
@@ -1248,6 +1553,12 @@ static void check_legacy_backend(const qzi_engine_config *config,
     p.mask = mask;
     p.mask_width = 64;
     p.mask_height = 64;
+    cl.base = c;
+    cl.lora = "nf2-dedistill-lora.safetensors";
+    cl.lora_scale = 1.0f;
+    pl.base = p;
+    pl.lora = "nf2-dedistill-lora.safetensors";
+    pl.lora_scale = 1.0f;
     id.base = *base;
     identity_rgb[0] = rgb;
     id.reference_rgb = identity_rgb;
@@ -1267,9 +1578,9 @@ static void check_legacy_backend(const qzi_engine_config *config,
     legacy.health = legacy_health;
     legacy.unload = legacy_unload;
     legacy.release_image = legacy_release;
-    /* All seven additive slots stay NULL: a backend compiled before the
-     * low-VRAM / Z-Image LoRA increments must still load and answer
-     * UNSUPPORTED. */
+    /* All nine additive slots stay NULL: a backend compiled before the
+     * low-VRAM / Z-Image LoRA / ControlNet+LoRA increments must still load
+     * and answer UNSUPPORTED. */
     legacy.generate_qwen21_edit = NULL;
     legacy.generate_zimage_control = NULL;
     legacy.generate_qwen21_edit_ex = NULL;
@@ -1277,6 +1588,8 @@ static void check_legacy_backend(const qzi_engine_config *config,
     legacy.generate_qwen21_identity_ref = NULL;
     legacy.set_memory_profile = NULL;
     legacy.generate_zimage_lora = NULL;
+    legacy.generate_zimage_control_lora = NULL;
+    legacy.generate_zimage_inpaint_lora = NULL;
 
     CHECK(qzi_register_backend(&legacy) == QZI_OK, "register legacy backend");
     status = qzi_engine_create(config, &engine, error, cap);
@@ -1311,6 +1624,12 @@ static void check_legacy_backend(const qzi_engine_config *config,
         CHECK(qzi_generate_zimage_lora(engine, &lr, NULL, &image, error, cap) ==
                   QZI_ERR_UNSUPPORTED,
               "legacy backend rejects Z-Image LoRA");
+        CHECK(qzi_generate_zimage_control_lora(engine, &cl, NULL, &image,
+                                               error, cap) == QZI_ERR_UNSUPPORTED,
+              "legacy backend rejects Z-Image ControlNet + LoRA");
+        CHECK(qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image,
+                                               error, cap) == QZI_ERR_UNSUPPORTED,
+              "legacy backend rejects Z-Image inpaint + LoRA");
         qzi_engine_destroy(engine);
     }
     CHECK(qzi_register_backend(NULL) == QZI_OK, "restore default backend");
@@ -1394,7 +1713,9 @@ int main(void)
           "low-VRAM feature advertised");
     CHECK((qzi_abi_features() & QZI_FEATURE_ZIMAGE_LORA) != 0,
           "Z-Image LoRA feature advertised");
-    CHECK(qzi_abi_features() == 0x7Fu, "feature mask is 0x7F");
+    CHECK((qzi_abi_features() & QZI_FEATURE_ZIMAGE_LORA_CONTROL) != 0,
+          "Z-Image ControlNet/inpaint + LoRA feature advertised");
+    CHECK(qzi_abi_features() == 0xFFu, "feature mask is 0xFF");
     CHECK(qzi_qwen21_edit_layout() == sizeof(qzi_qwen21_edit_request),
           "edit request layout size");
     CHECK(qzi_zimage_control_layout() == sizeof(qzi_zimage_control_request),
@@ -1409,6 +1730,10 @@ int main(void)
           "memory plan layout size");
     CHECK(qzi_zimage_lora_layout() == sizeof(qzi_zimage_lora_request),
           "Z-Image LoRA request layout size");
+    CHECK(qzi_zimage_control_lora_layout() == sizeof(qzi_zimage_control_lora_request),
+          "Z-Image ControlNet + LoRA request layout size");
+    CHECK(qzi_zimage_inpaint_lora_layout() == sizeof(qzi_zimage_inpaint_lora_request),
+          "Z-Image inpaint + LoRA request layout size");
     CHECK(strcmp(qzi_status_text(QZI_ERR_BUSY),
                  "a generation owns the device") == 0, "status text");
     CHECK(qzi_abi_layout(sizes, QZI_LAYOUT_SLOTS) == QZI_OK, "abi layout");
@@ -1515,10 +1840,9 @@ int main(void)
 
         check_zimage_lora_generation(engine, &zimage, error, sizeof(error));
         check_control_generation(engine, &zimage, error, sizeof(error));
-        /* Keep the Z-Image generations together: the last four requests must
-         * remain qwen21 advanced edits so the resident-model assertion below
-         * still expects QZI_MODEL_QWEN21. */
         check_inpaint_generation(engine, &zimage, error, sizeof(error));
+        check_control_lora_generation(engine, &zimage, error, sizeof(error));
+        check_inpaint_lora_generation(engine, &zimage, error, sizeof(error));
         check_edit_generation(engine, &qwen, error, sizeof(error));
         check_edit_ex_generation(engine, &qwen, error, sizeof(error));
         check_identity_ref_generation(engine, &qwen, error, sizeof(error));
@@ -1555,6 +1879,8 @@ int main(void)
                                             sizeof(error));
     extra_rejected += check_zimage_lora_validation(engine, &zimage, error,
                                                    sizeof(error));
+    extra_rejected += check_zimage_lora_control_validation(engine, &zimage, error,
+                                                           sizeof(error));
     extra_rejected += check_edit_validation(engine, &qwen, error,
                                             sizeof(error));
     extra_rejected += check_control_validation(engine, &zimage, error,
@@ -1571,8 +1897,9 @@ int main(void)
     if (reference) {
         /* 2 baseline + 2 LoRA + 1 zimage + 5 Z-Image LoRA + 6 control
          * (1 plain t2i + 5 control) + 5 inpaint (1 plain control + 4 inpaint)
+         * + 5 control+LoRA + 5 inpaint+LoRA
          * + 3 image-edit + 4 advanced-edit + 6 identity-ref generations. */
-        CHECK(health.served == 34, "served counter");
+        CHECK(health.served == 44, "served counter");
         CHECK(health.rejected == 2 + extra_rejected, "rejected counter");
         CHECK(health.reference_backend == 1, "reference backend flag");
         /* The last four generations are qwen21 advanced edits, so the resident

@@ -24,6 +24,10 @@ internal static unsafe class AbiGuard
     private static int _lowVramState;
     // 0 = not probed, 1 = no Z-Image LoRA, 2 = Z-Image LoRA verified.
     private static int _zImageLoraState;
+    // 0 = not probed, 1 = no combined ControlNet/inpaint + LoRA, 2 = verified.
+    private static int _zImageLoraControlState;
+    // 0 = not probed, 1 = no inpaint + LoRA, 2 = inpaint + LoRA verified.
+    private static int _zImageInpaintLoraState;
 
     internal static void Verify()
     {
@@ -325,6 +329,74 @@ internal static unsafe class AbiGuard
         nuint nativeSize = ((delegate* unmanaged<nuint>)layout)();
         Check("qzi_zimage_lora_request", nativeSize, sizeof(QziZImageLoraRequest));
         return true;
+    }
+
+    /// <summary>
+    /// True when the loaded library implements the eighth additive ABI v1
+    /// increment: Z-Image ControlNet / inpaint combined with a LoRA adapter.
+    /// The combined requests embed the ordinary ControlNet / inpaint request,
+    /// so <see cref="ZImageControlSupported"/> and
+    /// <see cref="ZImageLoraSupported"/> are hard prerequisites. Export
+    /// discovery of the feature query, both layout exports and both generate
+    /// symbols plus sizeof checks is the only safe probe; a v1 library
+    /// predating this increment has none of them.
+    /// </summary>
+    internal static bool ZImageLoraControlSupported
+    {
+        get
+        {
+            int state = Volatile.Read(ref _zImageLoraControlState);
+            if (state != 0) return state == 2;
+            Verify();
+            bool supported = ZImageControlSupported && ZImageLoraSupported &&
+                             ProbeZImageLoraControlFeatures();
+            Volatile.Write(ref _zImageLoraControlState, supported ? 2 : 1);
+            return supported;
+        }
+    }
+
+    private static bool ProbeZImageLoraControlFeatures()
+    {
+        IntPtr handle = NativeLibraryLoader.Handle;
+        if (handle == IntPtr.Zero) return false;
+        if (!NativeLibrary.TryGetExport(handle, "qzi_abi_features", out IntPtr features) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_zimage_control_lora_layout",
+                                        out IntPtr controlLayout) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_zimage_inpaint_lora_layout",
+                                        out IntPtr inpaintLayout) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_generate_zimage_control_lora", out _) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_generate_zimage_inpaint_lora", out _))
+            return false;
+
+        uint bits = ((delegate* unmanaged<uint>)features)();
+        if ((bits & NativeMethods.FeatureZImageLoraControl) == 0) return false;
+
+        Check("qzi_zimage_control_lora_request",
+              ((delegate* unmanaged<nuint>)controlLayout)(),
+              sizeof(QziZImageControlLoraRequest));
+        Check("qzi_zimage_inpaint_lora_request",
+              ((delegate* unmanaged<nuint>)inpaintLayout)(),
+              sizeof(QziZImageInpaintLoraRequest));
+        return true;
+    }
+
+    /// <summary>
+    /// True when the loaded library implements inpaint combined with a LoRA
+    /// adapter. The inpaint request embeds the ControlNet request, so both
+    /// <see cref="ZImageInpaintSupported"/> and
+    /// <see cref="ZImageLoraControlSupported"/> are hard prerequisites.
+    /// </summary>
+    internal static bool ZImageInpaintLoraSupported
+    {
+        get
+        {
+            int state = Volatile.Read(ref _zImageInpaintLoraState);
+            if (state != 0) return state == 2;
+            Verify();
+            bool supported = ZImageInpaintSupported && ZImageLoraControlSupported;
+            Volatile.Write(ref _zImageInpaintLoraState, supported ? 2 : 1);
+            return supported;
+        }
     }
 
     private static void Check(string name, nuint native, int managed)

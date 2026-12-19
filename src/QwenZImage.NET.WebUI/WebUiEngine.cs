@@ -73,6 +73,15 @@ public sealed record WebUiEngineHealth
     [JsonPropertyName("supports_zimage_lora")]
     public bool SupportsZImageLora { get; init; }
 
+    /// <summary>
+    /// Whether the loaded native library exports the eighth additive ABI v1
+    /// increment (Z-Image ControlNet / inpaint combined with a LoRA adapter).
+    /// Mirrors the top-level <c>supports_zimage_lora_control</c> flag in
+    /// <c>/api/health</c>.
+    /// </summary>
+    [JsonPropertyName("supports_zimage_lora_control")]
+    public bool SupportsZImageLoraControl { get; init; }
+
     /// <summary>Active memory profile (auto/high/balanced/low/lowest) or null.</summary>
     public string? MemoryProfile { get; init; }
 
@@ -130,6 +139,17 @@ public static class WebUiCapabilities
         "LoRA is unaffected.";
 
     /// <summary>
+    /// 400 message for a Z-Image ControlNet / inpaint + LoRA job on a library
+    /// without the eighth additive ABI v1 increment.
+    /// </summary>
+    public const string ZImageLoraControlUnavailable =
+        "The loaded native library does not implement Z-Image ControlNet / " +
+        "inpaint combined with LoRA (qzi_generate_zimage_control_lora / " +
+        "qzi_generate_zimage_inpaint_lora are not exported). Rebuild " +
+        "QwenZImageNative from the matching source tree; ControlNet, inpaint " +
+        "and plain Z-Image LoRA generation are unaffected.";
+
+    /// <summary>
     /// Two-argument overload kept for callers that predate the third additive
     /// increment; it assumes the advanced capability follows the basic one.
     /// </summary>
@@ -178,14 +198,9 @@ public static class WebUiCapabilities
                     supportsIdentityReference, supportsZImageLora: true);
 
     /// <summary>
-    /// Returns a 400-style error when <paramref name="options"/> needs a
-    /// feature the loaded library does not provide, otherwise <c>null</c>.
-    /// Editing, ControlNet, advanced editing, inpaint, identity references and
-    /// Z-Image LoRA are additive in ABI v1: an older library still serves
-    /// plain text-to-image but lacks the matching export. Rejecting here means
-    /// the operator sees a 400 instead of a queued job failing minutes later
-    /// (or silently degrading to text-to-image / the noise backend). The HTTP
-    /// endpoint always supplies the real capability probe results.
+    /// Seven-argument overload kept for callers that predate the eighth
+    /// additive increment (ControlNet / inpaint + LoRA); it assumes the
+    /// combined capability follows the plain LoRA capability.
     /// </summary>
     public static string? ErrorFor(GenerationOptions options,
                                    bool supportsImageEditing,
@@ -194,6 +209,30 @@ public static class WebUiCapabilities
                                    bool supportsInpaint,
                                    bool supportsIdentityReference,
                                    bool supportsZImageLora)
+        => ErrorFor(options, supportsImageEditing, supportsControlNet,
+                    supportsAdvancedEditing, supportsInpaint,
+                    supportsIdentityReference, supportsZImageLora,
+                    supportsZImageLoraControl: supportsZImageLora);
+
+    /// <summary>
+    /// Returns a 400-style error when <paramref name="options"/> needs a
+    /// feature the loaded library does not provide, otherwise <c>null</c>.
+    /// Editing, ControlNet, advanced editing, inpaint, identity references,
+    /// Z-Image LoRA and ControlNet / inpaint + LoRA are additive in ABI v1: an
+    /// older library still serves plain text-to-image but lacks the matching
+    /// export. Rejecting here means the operator sees a 400 instead of a
+    /// queued job failing minutes later (or silently degrading to text-to-image
+    /// / the noise backend). The HTTP endpoint always supplies the real
+    /// capability probe results.
+    /// </summary>
+    public static string? ErrorFor(GenerationOptions options,
+                                   bool supportsImageEditing,
+                                   bool supportsControlNet,
+                                   bool supportsAdvancedEditing,
+                                   bool supportsInpaint,
+                                   bool supportsIdentityReference,
+                                   bool supportsZImageLora,
+                                   bool supportsZImageLoraControl)
         => options switch
         {
             // Inpaint derives from ControlNet, so it must be matched first.
@@ -203,6 +242,12 @@ public static class WebUiCapabilities
             Qwen21EditExOptions when !supportsAdvancedEditing => AdvancedEditingUnavailable,
             Qwen21EditOptions when !supportsImageEditing => EditingUnavailable,
             ZImageControlOptions when !supportsControlNet => ControlNetUnavailable,
+            // ControlNet / inpaint + LoRA (eighth increment): matched before the
+            // plain Z-Image LoRA rule so a control request gets the specific
+            // combined-capability message.
+            ZImageControlOptions z when !string.IsNullOrEmpty(z.Lora) &&
+                                        !supportsZImageLoraControl =>
+                ZImageLoraControlUnavailable,
             ZImageOptions z when !string.IsNullOrEmpty(z.Lora) && !supportsZImageLora =>
                 ZImageLoraUnavailable,
             _ => null
@@ -274,6 +319,12 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
     /// </summary>
     public bool SupportsZImageLora => _client.SupportsZImageLora;
 
+    /// <summary>
+    /// Whether the loaded native library exports the eighth additive ABI v1
+    /// increment (Z-Image ControlNet / inpaint combined with a LoRA adapter).
+    /// </summary>
+    public bool SupportsZImageLoraControl => _client.SupportsZImageControlLora;
+
     /// <summary>Reads the resolved low-VRAM budget and live device VRAM.</summary>
     public QziMemoryPlan GetMemoryPlan() => _client.GetMemoryPlan();
 
@@ -337,6 +388,7 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
             SupportsIdentityReference = SupportsIdentityReference,
             SupportsLowVram = SupportsLowVram,
             SupportsZImageLora = SupportsZImageLora,
+            SupportsZImageLoraControl = SupportsZImageLoraControl,
             MemoryProfile = memoryProfile,
             PoolReleaseMib = poolReleaseMib,
             ReferenceEncodeCap = referenceEncodeCap

@@ -123,9 +123,9 @@
     </div>
 
     <!-- LoRA is a Qwen21 feature on BOTH tiers (the library and C ABI allow
-         it on turbo as well), and Z-Image text-to-image supports adapters
-         through the seventh ABI increment (ControlNet / inpaint reject them).
-         Changing the adapter or scale reloads the DiT. -->
+         it on turbo as well), and Z-Image supports adapters through the
+         seventh ABI increment (plain t2i) and the eighth (ControlNet /
+         inpaint). Changing the adapter or scale reloads the DiT. -->
     <div class="grid-2" data-only="lora">
       <div class="field">
         <label for="lora">LoRA <span class="hint" data-i18n="bare file name · adapter directory">bare file name · adapter directory</span></label>

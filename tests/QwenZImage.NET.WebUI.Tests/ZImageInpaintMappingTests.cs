@@ -213,15 +213,27 @@ public class ZImageInpaintMappingTests
     }
 
     [Fact]
-    public void Inpaint_Rejects_ZImage_Lora_Instead_Of_Dropping_It()
+    public void Inpaint_Accepts_ZImage_Lora_And_Gates_It_On_The_Combined_Capability()
     {
-        ArgumentException ex = Assert.Throws<ArgumentException>(() =>
+        // Eighth additive ABI v1 increment: inpaint forwards the LoRA adapter
+        // instead of rejecting it; the capability gate decides whether the
+        // loaded library can serve it.
+        ZImageInpaintOptions options = Assert.IsType<ZImageInpaintOptions>(
             RequestMapper.ToOptions(InpaintRequest(tweak: r =>
             {
                 r.Lora = "nf2-dedistill-lora.safetensors";
                 r.LoraScale = 1.0f;
             })));
-        Assert.Contains("plain text-to-image", ex.Message);
+        Assert.Equal("nf2-dedistill-lora.safetensors", options.Lora);
+        Assert.Equal(1.0f, options.LoraScale);
+
+        string? error = WebUiCapabilities.ErrorFor(options,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: false);
+        Assert.Equal(WebUiCapabilities.ZImageLoraControlUnavailable, error);
+        Assert.Null(WebUiCapabilities.ErrorFor(options,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: true));
     }
 
     // --------------------------------------------------------------- helpers

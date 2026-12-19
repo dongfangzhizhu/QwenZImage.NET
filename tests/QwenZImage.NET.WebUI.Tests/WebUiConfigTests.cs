@@ -1,4 +1,5 @@
 using System.Text.Json;
+using QwenZImage.NET;
 using QwenZImage.NET.WebUI;
 using Xunit;
 
@@ -122,12 +123,30 @@ public class WebUiConfigTests : IDisposable
         Assert.Null(WebUiCapabilities.ErrorFor(lora with { Lora = null },
             true, true, true, true, true, supportsZImageLora: false));
 
-        // /api/health exposes the literal flag built in Program.cs.
+        // /api/health exposes the literal flags built in Program.cs.
         string json = JsonSerializer.Serialize(
-            new { supports_zimage_lora = true }, WebUiJson.Options);
+            new { supports_zimage_lora = true, supports_zimage_lora_control = true },
+            WebUiJson.Options);
         using JsonDocument doc = JsonDocument.Parse(json);
         Assert.True(doc.RootElement.GetProperty("supports_zimage_lora").GetBoolean());
+        Assert.True(doc.RootElement.GetProperty("supports_zimage_lora_control").GetBoolean());
         Assert.False(new WebUiEngineHealth().SupportsZImageLora);
+        Assert.False(new WebUiEngineHealth().SupportsZImageLoraControl);
+
+        // Eighth increment: ControlNet + LoRA needs the combined capability.
+        ZImageControlOptions controlLora = new()
+        {
+            Prompt = "a red fox", Width = 64, Height = 64,
+            ControlImage = QziRasterImage.FromPlanar(new byte[3 * 32 * 32], 32, 32, 3),
+            Lora = "nf2-dedistill-lora.safetensors"
+        };
+        string? combinedError = WebUiCapabilities.ErrorFor(controlLora,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: false);
+        Assert.Equal(WebUiCapabilities.ZImageLoraControlUnavailable, combinedError);
+        Assert.Null(WebUiCapabilities.ErrorFor(controlLora,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: true));
     }
 
     [Fact]

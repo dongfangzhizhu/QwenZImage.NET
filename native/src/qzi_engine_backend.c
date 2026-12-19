@@ -1867,14 +1867,16 @@ static qzi_status qzen_generate_zimage_impl(void *context,
     qzi_status status = QZI_ERR_ENGINE;
 
     /* Defensive: the ABI layer already validates and normalises, but a custom
-     * backend registration can call this function directly. */
+     * backend registration can call this function directly. A combined
+     * ControlNet / inpaint + LoRA call validates BOTH parts. */
     if (inpaint) {
         status = qzi_validate_zimage_inpaint(inpaint, error, error_cap);
         if (status != QZI_OK) return status;
     } else if (control_eff) {
         status = qzi_validate_zimage_control(control_eff, error, error_cap);
         if (status != QZI_OK) return status;
-    } else if (lora_req) {
+    }
+    if (lora_req) {
         status = qzi_validate_zimage_lora(lora_req, error, error_cap);
         if (status != QZI_OK) return status;
     }
@@ -2293,6 +2295,44 @@ static qzi_status qzen_generate_zimage_lora(
                                      callbacks, out_image, error, error_cap);
 }
 
+/* Eighth additive ABI v1 increment: ControlNet / inpaint combined with a LoRA
+ * adapter. qzen_generate_zimage_impl already accepts the control / inpaint
+ * request AND a LoRA request in the same call, so these wrappers only build
+ * the embedded t2i LoRA view (adapter fields + the embedded t2i base). */
+static qzi_status qzen_generate_zimage_control_lora(
+                                       void *context,
+                                       const qzi_zimage_control_lora_request *request,
+                                       const qzi_callbacks *callbacks,
+                                       qzi_image *out_image,
+                                       char *error, size_t error_cap)
+{
+    qzi_zimage_lora_request lora;
+    memset(&lora, 0, sizeof(lora));
+    lora.base = request->base.base;
+    lora.lora = request->lora;
+    lora.lora_scale = request->lora_scale;
+    return qzen_generate_zimage_impl(context, NULL, &request->base, NULL,
+                                     &lora, callbacks, out_image, error,
+                                     error_cap);
+}
+
+static qzi_status qzen_generate_zimage_inpaint_lora(
+                                       void *context,
+                                       const qzi_zimage_inpaint_lora_request *request,
+                                       const qzi_callbacks *callbacks,
+                                       qzi_image *out_image,
+                                       char *error, size_t error_cap)
+{
+    qzi_zimage_lora_request lora;
+    memset(&lora, 0, sizeof(lora));
+    lora.base = request->base.base.base;
+    lora.lora = request->lora;
+    lora.lora_scale = request->lora_scale;
+    return qzen_generate_zimage_impl(context, NULL, NULL, &request->base,
+                                     &lora, callbacks, out_image, error,
+                                     error_cap);
+}
+
 /* ------------------------------------------------- vtable: health / unload */
 
 static qzi_status qzen_health(void *context, qzi_health *out,
@@ -2412,7 +2452,9 @@ static const qzi_backend qzen_vtable = {
     qzen_generate_zimage_inpaint,
     qzen_generate_qwen21_identity_ref,
     qzen_set_memory_profile,
-    qzen_generate_zimage_lora
+    qzen_generate_zimage_lora,
+    qzen_generate_zimage_control_lora,
+    qzen_generate_zimage_inpaint_lora
 };
 
 const qzi_backend *qzi_real_backend(void)

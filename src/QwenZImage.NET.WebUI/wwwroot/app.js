@@ -320,9 +320,11 @@ const state = {
   controlWidth: 0,
   controlHeight: 0,
   // Seventh additive ABI v1 increment: Z-Image LoRA adapters on plain t2i.
-  // Health gates the LoRA fields for the Z-Image family; Qwen-Image 2.1 LoRA
-  // has been part of the base ABI since the first release.
+  // Eighth increment adds ControlNet / inpaint + LoRA. Health gates the LoRA
+  // fields for the Z-Image family; Qwen-Image 2.1 LoRA has been part of the
+  // base ABI since the first release.
   zimageLoraAvailable: false,
+  zimageLoraControlAvailable: false,
   controlMeta: null,
   controlnetAvailable: true,
   preprocessCapabilities: null,
@@ -413,10 +415,12 @@ async function refreshHealth() {
         memSelect.hidden = !lowVram;
         if (lowVram && mem && memSelect.value !== mem) memSelect.value = mem;
       }
-      // Seventh additive increment: Z-Image LoRA adapters on plain t2i. An
-      // older native library still serves plain Z-Image, so hide the LoRA
-      // fields for the Z-Image family instead of queueing a failing job.
+      // Seventh additive increment: Z-Image LoRA adapters on plain t2i.
+      // Eighth increment: ControlNet / inpaint + LoRA. An older native
+      // library still serves plain Z-Image, so hide the LoRA fields for the
+      // Z-Image family instead of queueing a failing job.
       state.zimageLoraAvailable = h.supports_zimage_lora === true;
+      state.zimageLoraControlAvailable = h.supports_zimage_lora_control === true;
       syncModelUI();
       $("backend-banner").hidden = !reference;
       // /api/preprocess advertises its operators and which WanGP ONNX
@@ -557,11 +561,14 @@ function syncModelUI() {
   // image, type and scale controls. "zimage-inpaint" reuses that control
   // block plus the shared brush mask canvas; qwen21-only sub-fields of the
   // edit block are hidden via their own data-only="qwen21-edit" markers.
-  // "lora" is visible for Qwen-Image 2.1 (any mode) and for plain Z-Image
-  // text-to-image when the loaded native library exports the seventh ABI
-  // increment; ControlNet / inpaint reject adapters.
+  // "lora" is visible for Qwen-Image 2.1 (any mode) and for Z-Image when the
+  // loaded native library exports the matching increment: plain t2i needs the
+  // seventh (supports_zimage_lora), ControlNet / inpaint need the eighth
+  // (supports_zimage_lora_control).
   const showLora = family === "qwen21" ||
-    (family === "zimage" && !isControlLike() && state.zimageLoraAvailable);
+    (family === "zimage" && (isControlLike()
+      ? state.zimageLoraControlAvailable
+      : state.zimageLoraAvailable));
   document.querySelectorAll("[data-only]").forEach((el) => {
     const only = el.getAttribute("data-only");
     el.hidden = only === "qwen21" ? family !== "qwen21"
@@ -1048,10 +1055,13 @@ function buildRequestBody() {
     }
   } else {
     body.checkpoint = $("checkpoint").value;
-    // Plain Z-Image text-to-image accepts a LoRA adapter (seventh ABI
-    // increment); ControlNet / inpaint reject it, so only send it for the
-    // plain model on a library that supports it.
-    if (!isControlLike() && state.zimageLoraAvailable) {
+    // Plain Z-Image text-to-image needs the seventh ABI increment; ControlNet
+    // / inpaint need the eighth (combined LoRA + hint). Only send the adapter
+    // when the loaded library advertises the matching capability.
+    const loraAllowed = isControlLike()
+      ? state.zimageLoraControlAvailable
+      : state.zimageLoraAvailable;
+    if (loraAllowed) {
       const lora = $("lora").value.trim();
       if (lora) {
         body.lora = lora;

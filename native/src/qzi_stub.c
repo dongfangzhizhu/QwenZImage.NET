@@ -583,7 +583,8 @@ static qzi_status stub_generate_zimage_impl(void *context,
     size_t png_size = 0;
     /* An inpaint request embeds the ordinary ControlNet request, so every
      * downstream path sees one unified `control_eff` pointer. A LoRA request
-     * is only ever a plain t2i request (no control / inpaint combination). */
+     * may be combined with ControlNet / inpaint (eighth ABI v1 increment), so
+     * the adapter tag is mixed in independently of control_eff. */
     const qzi_zimage_control_request *control_eff =
         control ? control : (inpaint ? &inpaint->base : NULL);
     const qzi_zimage_request *request =
@@ -601,11 +602,19 @@ static qzi_status stub_generate_zimage_impl(void *context,
                    s->config_tag;
 
     /* Validate BEFORE hashing any caller-owned pixel buffer (an integrator may
-     * call the backend directly with a bogus control_width / mask_width). */
-    status = inpaint ? qzi_validate_zimage_inpaint(inpaint, error, error_cap)
-             : control_eff ? qzi_validate_zimage_control(control_eff, error, error_cap)
-             : lora_req ? qzi_validate_zimage_lora(lora_req, error, error_cap)
-             : qzi_validate_zimage(request, error, error_cap);
+     * call the backend directly with a bogus control_width / mask_width). The
+     * adapter fields are validated in addition whenever a LoRA request is
+     * present, so a combined ControlNet + LoRA call checks both. */
+    if (inpaint)
+        status = qzi_validate_zimage_inpaint(inpaint, error, error_cap);
+    else if (control_eff)
+        status = qzi_validate_zimage_control(control_eff, error, error_cap);
+    else if (!lora_req)
+        status = qzi_validate_zimage(request, error, error_cap);
+    else
+        status = QZI_OK;
+    if (status == QZI_OK && lora_req)
+        status = qzi_validate_zimage_lora(lora_req, error, error_cap);
     if (status != QZI_OK) return status;
     if (!s->zimage_dir) {
         qzi_set_error(error, error_cap,
@@ -714,6 +723,44 @@ static qzi_status stub_generate_zimage_lora(void *context,
                                      callbacks, out_image, error, error_cap);
 }
 
+/* Eighth additive ABI v1 increment: ControlNet / inpaint + LoRA. Both wrappers
+ * build the embedded t2i LoRA view so stub_generate_zimage_impl sees the
+ * control/inpaint request AND the adapter in one call, exactly like the real
+ * backend. */
+static qzi_status stub_generate_zimage_control_lora(
+                                            void *context,
+                                            const qzi_zimage_control_lora_request *request,
+                                            const qzi_callbacks *callbacks,
+                                            qzi_image *out_image,
+                                            char *error, size_t error_cap)
+{
+    qzi_zimage_lora_request lora;
+    memset(&lora, 0, sizeof(lora));
+    lora.base = request->base.base;
+    lora.lora = request->lora;
+    lora.lora_scale = request->lora_scale;
+    return stub_generate_zimage_impl(context, NULL, &request->base, NULL,
+                                     &lora, callbacks, out_image, error,
+                                     error_cap);
+}
+
+static qzi_status stub_generate_zimage_inpaint_lora(
+                                            void *context,
+                                            const qzi_zimage_inpaint_lora_request *request,
+                                            const qzi_callbacks *callbacks,
+                                            qzi_image *out_image,
+                                            char *error, size_t error_cap)
+{
+    qzi_zimage_lora_request lora;
+    memset(&lora, 0, sizeof(lora));
+    lora.base = request->base.base.base;
+    lora.lora = request->lora;
+    lora.lora_scale = request->lora_scale;
+    return stub_generate_zimage_impl(context, NULL, NULL, &request->base,
+                                     &lora, callbacks, out_image, error,
+                                     error_cap);
+}
+
 const qzi_backend qzi_reference_vtable = {
     QZI_ABI_VERSION,
     "qzi-reference",
@@ -730,7 +777,9 @@ const qzi_backend qzi_reference_vtable = {
     stub_generate_zimage_inpaint,
     stub_generate_qwen21_identity_ref,
     stub_set_memory_profile,
-    stub_generate_zimage_lora
+    stub_generate_zimage_lora,
+    stub_generate_zimage_control_lora,
+    stub_generate_zimage_inpaint_lora
 };
 
 /* The vtable's context pointer must be per-engine, not a global: qzi.c copies

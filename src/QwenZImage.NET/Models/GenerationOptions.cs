@@ -289,8 +289,9 @@ public record ZImageOptions : GenerationOptions
     /// Bare LoRA adapter file name (≤ 255 UTF-8 bytes) resolved inside the
     /// engine's <c>zimage_lora_dir</c>. Works for BF16 / Quanto and Nunchaku
     /// checkpoints; changing the adapter or its scale forces a DiT reload.
-    /// Forbidden: path separators, ':', '..' and control characters. Only
-    /// supported on plain text-to-image requests (not ControlNet / inpainting).
+    /// Forbidden: path separators, ':', '..' and control characters. Applies
+    /// to plain text-to-image as well as ControlNet / inpaint requests (the
+    /// latter require the eighth additive ABI v1 increment).
     /// </summary>
     public string? Lora { get; init; }
 

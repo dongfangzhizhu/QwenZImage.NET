@@ -124,12 +124,33 @@ typedef struct qzi_backend {
 
     /* Optional, additive in ABI v1: Z-Image LoRA adapters. NULL makes
      * qzi_generate_zimage_lora() report QZI_ERR_UNSUPPORTED while all seven
-     * older generate paths keep working unchanged. Always the LAST slot. */
+     * older generate paths keep working unchanged. */
     qzi_status (*generate_zimage_lora)(void *context,
                                        const qzi_zimage_lora_request *request,
                                        const qzi_callbacks *callbacks,
                                        qzi_image *out_image,
                                        char *error, size_t error_cap);
+
+    /* Optional, additive in ABI v1 (eighth increment): Z-Image ControlNet and
+     * inpaint combined with a LoRA adapter. NULL makes
+     * qzi_generate_zimage_control_lora() / qzi_generate_zimage_inpaint_lora()
+     * report QZI_ERR_UNSUPPORTED while every older generate path keeps working
+     * unchanged. Like every optional slot these stay at the END of the vtable
+     * so an integrator that recompiles against this header keeps every
+     * existing slot at the same offset. */
+    qzi_status (*generate_zimage_control_lora)(
+                                    void *context,
+                                    const qzi_zimage_control_lora_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap);
+    /* Always the LAST slot. */
+    qzi_status (*generate_zimage_inpaint_lora)(
+                                    void *context,
+                                    const qzi_zimage_inpaint_lora_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap);
 } qzi_backend;
 
 /* Filled in by the built-in deterministic reference backend. Exposed so an

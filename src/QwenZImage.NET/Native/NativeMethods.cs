@@ -51,6 +51,14 @@ internal static unsafe partial class NativeMethods
     /// </summary>
     internal const uint FeatureZImageLora = 0x40u;
 
+    /// <summary>
+    /// Capability bit for Z-Image ControlNet / inpaint combined with a LoRA
+    /// adapter (eighth additive ABI v1 increment). Covers both
+    /// qzi_generate_zimage_control_lora and qzi_generate_zimage_inpaint_lora.
+    /// Added without bumping the ABI.
+    /// </summary>
+    internal const uint FeatureZImageLoraControl = 0x80u;
+
     [LibraryImport(LibraryName, EntryPoint = "qzi_abi_version")]
     internal static partial uint AbiVersion();
 
@@ -208,6 +216,45 @@ internal static unsafe partial class NativeMethods
     [LibraryImport(LibraryName, EntryPoint = "qzi_generate_zimage_lora")]
     internal static partial int GenerateZImageLora(IntPtr engine,
                                                    QziZImageLoraRequest* request,
+                                                   QziCallbacks* callbacks,
+                                                   QziImage* image,
+                                                   byte* error, nuint errorCap);
+
+    /// <summary>
+    /// Additive in ABI v1, eighth increment (Z-Image ControlNet / inpaint +
+    /// LoRA). Never call until <see cref="AbiGuard.ZImageLoraControlSupported"/>
+    /// has confirmed the exports exist.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_zimage_control_lora_layout")]
+    internal static partial nuint ZImageControlLoraLayout();
+
+    [LibraryImport(LibraryName, EntryPoint = "qzi_zimage_inpaint_lora_layout")]
+    internal static partial nuint ZImageInpaintLoraLayout();
+
+    /// <summary>
+    /// Additive in ABI v1, eighth increment: Z-Image ControlNet with a LoRA
+    /// adapter. Older libraries do not export this symbol, so never call it
+    /// until <see cref="AbiGuard.ZImageLoraControlSupported"/> has confirmed
+    /// the export exists.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_generate_zimage_control_lora")]
+    internal static partial int GenerateZImageControlLora(
+                                                   IntPtr engine,
+                                                   QziZImageControlLoraRequest* request,
+                                                   QziCallbacks* callbacks,
+                                                   QziImage* image,
+                                                   byte* error, nuint errorCap);
+
+    /// <summary>
+    /// Additive in ABI v1, eighth increment: Z-Image inpaint with a LoRA
+    /// adapter. Older libraries do not export this symbol, so never call it
+    /// until <see cref="AbiGuard.ZImageInpaintLoraSupported"/> has confirmed
+    /// the export exists.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_generate_zimage_inpaint_lora")]
+    internal static partial int GenerateZImageInpaintLora(
+                                                   IntPtr engine,
+                                                   QziZImageInpaintLoraRequest* request,
                                                    QziCallbacks* callbacks,
                                                    QziImage* image,
                                                    byte* error, nuint errorCap);

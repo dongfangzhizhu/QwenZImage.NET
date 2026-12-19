@@ -171,7 +171,7 @@ public class ValidationTests
     }
 
     [Fact]
-    public void ZImage_Lora_Is_Rejected_On_ControlNet_And_Inpaint()
+    public void ZImage_Lora_Is_Accepted_On_ControlNet_And_Inpaint()
     {
         QziRasterImage controlImage = QziRasterImage.FromPlanar(new byte[3 * 2 * 2], 2, 2, 3);
         ZImageControlOptions control = new()
@@ -180,12 +180,12 @@ public class ValidationTests
             ControlImage = controlImage,
             Lora = "a.safetensors"
         };
-        ArgumentException ex = Assert.Throws<ArgumentException>(
-            () => RequestValidator.Validate(control));
-        Assert.Contains("plain text-to-image", ex.Message);
-        // The main dispatcher must reach the same rejection.
+        // Eighth additive ABI v1 increment: ControlNet / inpaint accept a LoRA
+        // adapter and apply the ordinary bare-name / scale rules.
+        RequestValidator.Validate(control);
+        RequestValidator.Validate((GenerationOptions)control);
         Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
-            (GenerationOptions)control));
+            control with { Lora = "../escape.safetensors" }));
 
         ZImageInpaintOptions inpaint = new()
         {
@@ -194,7 +194,9 @@ public class ValidationTests
             Mask = QziRasterImage.SolidMask(2, 2, 255),
             Lora = "a.safetensors"
         };
-        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(inpaint));
+        RequestValidator.Validate(inpaint);
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            inpaint with { LoraScale = 5.0f }));
     }
 
     [Fact]

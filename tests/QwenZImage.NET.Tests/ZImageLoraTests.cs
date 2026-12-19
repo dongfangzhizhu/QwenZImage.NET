@@ -240,7 +240,7 @@ public class ZImageLoraTests
     }
 
     [Fact]
-    public void ControlNet_And_Inpaint_Reject_Lora()
+    public void ControlNet_And_Inpaint_Accept_Lora_And_Validate_It()
     {
         QziRasterImage rgb = QziRasterImage.FromPlanar(new byte[3 * 32 * 32], 32, 32, 3);
         ZImageControlOptions control = new()
@@ -248,18 +248,27 @@ public class ZImageLoraTests
             Prompt = "a fox", Width = 32, Height = 32, ControlImage = rgb,
             Lora = Adapter
         };
-        ArgumentException ex = Assert.Throws<ArgumentException>(
-            () => RequestValidator.Validate(control));
-        Assert.Contains("plain text-to-image", ex.Message);
+        // Eighth additive ABI v1 increment: ControlNet / inpaint accept LoRA
+        // and apply the same bare-name / scale rules as plain t2i.
+        RequestValidator.Validate(control);
+        RequestValidator.Validate((GenerationOptions)control);
+        RequestValidator.Validate(control with { LoraScale = 2.0f });
         Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
-            (GenerationOptions)control));
+            control with { Lora = "../escape.safetensors" }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            control with { LoraScale = 5.0f }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            control with { Lora = null, LoraScale = 1.0f }));
 
         ZImageInpaintOptions inpaint = new()
         {
             Prompt = "a fox", Width = 32, Height = 32, ControlImage = rgb,
             Mask = QziRasterImage.SolidMask(32, 32, 255), Lora = Adapter
         };
-        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(inpaint));
+        RequestValidator.Validate(inpaint);
+        RequestValidator.Validate(inpaint with { LoraScale = 0.5f });
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            inpaint with { Lora = "C:escape.safetensors" }));
     }
 
     // --------------------------------------------------------- generation

@@ -306,11 +306,9 @@ public static class RequestValidator
                     "or an id listed by the engine's pack scan.", nameof(options));
         }
 
-        if (!string.IsNullOrEmpty(options.Lora) &&
-            options.GetType() != typeof(ZImageOptions))
-            throw new ArgumentException(
-                "Z-Image LoRA is only supported on plain text-to-image requests " +
-                "(not ControlNet or inpainting).", nameof(options));
+        // LoRA applies to plain t2i as well as ControlNet / inpaint (eighth
+        // additive ABI v1 increment); the same bare-name and scale rules hold
+        // on every Z-Image entry point.
         ValidateLoraFields(options.Lora, options.LoraScale,
                            options.EffectiveLoraScale, nameof(options));
     }

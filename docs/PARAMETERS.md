@@ -165,17 +165,27 @@ WebUI 等价字段见 [WEBUI.md](WEBUI.md)（`identity_refs` / `identity_ref_wei
 | `Width` / `Height` | 1024 / 1024 | **16 的倍数**，正数，`≤ 2048`，面积 `≤ 2048×2048` |
 | `Checkpoint` | `"bf16"` | `null` / `""` / `"bf16"`（默认）、`"nunchaku"`，或以 `"nunchaku-"` 开头的 pack id（如 `"nunchaku-r256"`） |
 | 不支持的 checkpoint | — | 任何含 `fp4` 的 id（**大小写不敏感**，如 `svdq-fp4-r256`、`SVDQ-FP4-r256`）以及未知值 → 托管侧 `ArgumentException`，native 侧 `QZI_ERR_UNSUPPORTED`（引擎只解码 int4）。两侧用同一套大小写无关判定 |
-| `Lora` | `null` | **裸文件名**，UTF-8 字节数 ≤ **255**（`QZI_LORA_NAME_MAX`）；禁止 `/`、`\`、`:`、`..` 与控制字符（`< 0x20`、`0x7f`）；在 `zimage_lora_dir` 中解析。**仅纯文生图**：`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被托管与 native 两侧拒绝（不静默丢弃） |
+| `Lora` | `null` | **裸文件名**，UTF-8 字节数 ≤ **255**（`QZI_LORA_NAME_MAX`）；禁止 `/`、`\`、`:`、`..` 与控制字符（`< 0x20`、`0x7f`）；在 `zimage_lora_dir` 中解析。适用于纯文生图、`ZImageControlOptions`（ControlNet）与 `ZImageInpaintOptions`（inpaint）：后两者走第八个 ABI v1 增量组合入口，老 native 库缺该能力时调用前抛 `QziException(Unsupported)` |
 | `LoraScale` | `null` → `1.0` | 必须有限（非 NaN / Inf）且在 `0.05..4`；**没有 `Lora` 却设置 `LoraScale` 会报错**。托管侧在没有 LoRA 时向 native 发送 `0.0f` sentinel |
 
-Z-Image Turbo 使用**固定 8 步调度、无 CFG 分支**，因此请求中**没有** `steps`、`guidance`、`negative_prompt` 字段——这不是遗漏，而是模型本身的约束。对应 native 结构体 `qzi_zimage_request`；带 LoRA 时使用第七个 ABI v1 增量结构体 `qzi_zimage_lora_request`（嵌入普通请求 + `lora` + `lora_scale`），入口 `qzi_generate_zimage_lora()`，`.NET` 侧 `GenerateZImageAsync()` 直接按 `Lora` 是否为空分派；老 native 库缺该导出时 `SupportsZImageLora == false`，带 LoRA 调用抛 `QziException(QziStatus.Unsupported)`。
+Z-Image Turbo 使用**固定 8 步调度、无 CFG 分支**，因此请求中**没有** `steps`、`guidance`、`negative_prompt` 字段——这不是遗漏，而是模型本身的约束。对应 native 结构体 `qzi_zimage_request`；带 LoRA 时使用第七个 ABI v1 增量结构体 `qzi_zimage_lora_request`（嵌入普通请求 + `lora` + `lora_scale`），入口 `qzi_generate_zimage_lora()`；ControlNet / inpaint 带 LoRA 时使用第八个增量的 `qzi_zimage_control_lora_request` / `qzi_zimage_inpaint_lora_request`，入口 `qzi_generate_zimage_control_lora()` / `qzi_generate_zimage_inpaint_lora()`。`.NET` 侧 `GenerateZImageAsync()` / `GenerateZImageControlAsync()` / `GenerateZImageInpaintAsync()` 均按 `Lora` 是否为空分派；老 native 库缺对应导出时 `SupportsZImageLora` / `SupportsZImageControlLora` / `SupportsZImageInpaintLora` 为 `false`，带 LoRA 调用抛 `QziException(QziStatus.Unsupported)`。
 
 ### Z-Image LoRA（第七个 ABI v1 增量）
 
 - **权重兼容**：BF16 / Quanto INT8 层的 adapter 在加载时合并进宿主 BF16 权重（`W' = W + scale · up @ down`，F32 计算后舍入回 BF16）；Nunchaku SVDQ int4 层保持 4-bit pack 不变，adapter 作为可加的 BF16 低秩分支逐层参与计算（`to_q` / `to_k` 与权重同一套 RoPE 行重排）。`bf16` / `nunchaku` / `nunchaku-r*` 均可用。
-- **键名**：遵循 WanGP / ComfyUI Z-Image 命名 —— `transformer.{layers|noise_refiner|context_refiner}.N.{attention.to_q|to_k|to_v|to_out.0, feed_forward.w1|w2|w3, adaLN_modulation.0}.{lora_A|lora_B}.weight`，兼容可选的 `diffusion_model.` 前缀与 `.lora.down.weight` / `.lora.up.weight`、`.lora_down.weight` / `.lora_up.weight` 别名。只识别形状与宿主层一致的 `[rank, in]` / `[out, rank]` 对；张量 dtype 支持 BF16 / F16 / F32（INT8 等明确拒绝），不读取 `.alpha`（与 ComfyUI 的 LoRA 加载按文件内无 alpha 时系数 1.0 一致）。
+- **键名**：遵循 WanGP / ComfyUI Z-Image 命名 —— `transformer.{layers|noise_refiner|context_refiner}.N.{attention.to_q|to_k|to_v|to_out.0, feed_forward.w1|w2|w3, adaLN_modulation.0}.{lora_A|lora_B}.weight`，兼容可选的 `diffusion_model.` 前缀与 `.lora.down.weight` / `.lora.up.weight`、`.lora_down.weight` / `.lora_up.weight` 别名；非 block 投影（`t_embedder.mlp.0|2`、`x_embedder`、`cap_embedder.1`、`final_layer.linear` 等）同样支持。只识别形状与宿主层一致的 `[rank, in]` / `[out, rank]` 对；张量 dtype 支持 BF16 / F16 / F32（INT8 等明确拒绝）。
+- **alpha / rank 缩放**：存在 `{module}.alpha` 标量时有效强度 `scale * alpha / rank`（ComfyUI 语义，alpha 必须有限且为正）；没有该张量时系数为 `1.0`。存在 `{module}.dora_scale` 时识别为 DoRA 并明确拒绝。
 - **显存与重载**：adapter 合并后 DiT 常驻状态即带该 adapter，**切换 adapter、改变 scale、去掉 LoRA 都触发 DiT 重载**（`"model load"` phase；512² BF16 实测加载 55 s → 带 270 投影合并 67 s）。`low` / `lowest` 块换出对带 LoRA 的 Z-Image 请求同样回退常驻。
-- **只支持文生图**：ControlNet / inpaint 入口不接受 LoRA，带 `Lora` 的请求在参数校验阶段即被拒绝；典型 Z-Image LoRA 为 `nf2-dedistill-lora.safetensors`（NitroFusion2 de-distill，rank 64，270 个投影）。
+- **作用范围**：第七增量仅覆盖纯 t2i；ControlNet / inpaint 上的 LoRA 由第八个 ABI v1 增量提供（见下节）。典型 Z-Image LoRA 为 `nf2-dedistill-lora.safetensors`（NitroFusion2 de-distill，rank 64，270 个投影）。
+
+### Z-Image ControlNet / inpaint + LoRA（第八个 ABI v1 增量）
+
+`ZImageControlOptions` 与 `ZImageInpaintOptions` 继承 `ZImageOptions`，因此 `Lora` / `LoraScale` 字段与上表规则完全相同；带 `Lora` 时托管层改调 `qzi_generate_zimage_control_lora()` / `qzi_generate_zimage_inpaint_lora()`，其余 ControlNet / inpaint 字段（`ControlType`、`ControlScale`、`ControlImage`、`MaskImage` 等）规则不变。
+
+- **能力探测**：`QziClient.SupportsZImageControlLora`（依赖 `SupportsControlNet` 与 `SupportsZImageLora`）与 `SupportsZImageInpaintLora`（依赖 `SupportsInpaint` 与前者）；WebUI `/api/health` 的 `supports_zimage_lora_control` 同步暴露。
+- **合并与注入**：LoRA 合并与 ControlNet / inpaint hint 注入共用第七增量的实现，BF16 / Quanto 就地合并、Nunchaku SVDQ int4 低秩分支、alpha/rank 缩放与 DoRA 拒绝规则完全一致；adapter 变化同样触发 DiT 重载并上报 `"model load"`。
+- **清除恢复**：`Lora = null` 时走普通 ControlNet / inpaint 入口，同 seed 输出与无 LoRA 基线逐字节一致（`qzi_abi_smoke` 与真机回归均含此对照）。
+- **校验**：非法 `Lora` / `LoraScale`（路径字符、超长名、越界、无 Lora 却带非零 scale）在托管校验与 native 侧同样拒绝；缺第八增量能力时抛 `QziException(QziStatus.Unsupported)`。
 
 ### 逐组件替换（引擎配置，不是请求字段）
 

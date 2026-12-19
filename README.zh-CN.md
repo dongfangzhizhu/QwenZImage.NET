@@ -76,24 +76,24 @@ Console.WriteLine(client.GetHealth().IsReferenceBackend
 | Z-Image Turbo（bf16 / Nunchaku int4） | `GenerateZImage(Async)` · `ZImageOptions` |
 | Z-Image ControlNet Union 2.1 | `GenerateZImageControl(Async)` · `ZImageControlOptions` |
 | Z-Image 遮罩重绘 | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
-| Z-Image LoRA（纯文生图；bf16 / Nunchaku int4） | `GenerateZImage(Async)` · `ZImageOptions.Lora` |
+| Z-Image LoRA（文生图 / ControlNet / 遮罩重绘；bf16 / Nunchaku int4） | `GenerateZImage(Async)` / `GenerateZImageControl(Async)` / `GenerateZImageInpaint(Async)` · `.Lora` |
 | 低显存 / 内存 profile | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
 | 串行队列 / 取消 / 重试 / 进度事件 | `QziGenerationQueue` |
 | 零拷贝直写流 | `WriteTo(Async)` |
 
 ### 可选能力探测
 
-上表前九项是 ABI v1 的可选导出，用下列属性探测后再调用；`SupportsInpaint` 依赖 `SupportsControlNet`。
+上表前九项是 ABI v1 的可选导出，用下列属性探测后再调用；`SupportsInpaint` 依赖 `SupportsControlNet`，`SupportsZImageControlLora` 依赖 `SupportsControlNet` 与 `SupportsZImageLora`，`SupportsZImageInpaintLora` 依赖 `SupportsInpaint` 与 `SupportsZImageControlLora`。
 
 ```text
 SupportsImageEditing   SupportsControlNet       SupportsAdvancedEditing
 SupportsInpaint        SupportsIdentityReference SupportsLowVram
-SupportsZImageLora
+SupportsZImageLora     SupportsZImageControlLora SupportsZImageInpaintLora
 ```
 
 ### Z-Image LoRA 适配器
 
-`ZImageOptions.Lora` / `LoraScale` 为**纯 Z-Image 文生图**挂载 ComfyUI 风格的 `.safetensors` 适配器，文件从 `zimage_lora_dir`（或 `QZI_ZIMAGE_LORA_DIR`）解析：
+`ZImageOptions.Lora` / `LoraScale` 为 **Z-Image 文生图、ControlNet 与遮罩重绘**挂载 ComfyUI 风格的 `.safetensors` 适配器，文件从 `zimage_lora_dir`（或 `QZI_ZIMAGE_LORA_DIR`）解析：
 
 ```csharp
 using GenerationResult lora = await client.GenerateZImageAsync(
@@ -107,20 +107,20 @@ using GenerationResult lora = await client.GenerateZImageAsync(
 
 | 方面 | 行为 |
 | --- | --- |
-| 适用范围 | 仅纯 Z-Image 文生图；`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被拒绝 |
+| 适用范围 | Z-Image 文生图（第七增量）以及 ControlNet / 遮罩重绘（第八增量）；三种请求都通过 `.Lora` 携带适配器，能力缺失时抛 `QziException(Unsupported)` |
 | 校验 | 裸文件名（≤ 255 UTF-8 字节）在 `zimage_lora_dir` 内解析；`LoraScale ∈ [0.05, 4]`（默认 1.0）；非零 scale 必须带 `Lora` |
 | 适配器键名 | ComfyUI 命名 `[transformer.\|diffusion_model.]{layers\|noise_refiner\|context_refiner}.N.<module>.{lora_A\|lora_B}.weight`（别名 `.lora.down.weight` / `.lora.up.weight` / `.lora_down.weight` / `.lora_up.weight`）；非 block 投影 `t_embedder.mlp.0\|2`、`x_embedder`（`all_x_embedder.2-1`）、`cap_embedder.1`、`final_layer.linear`、`final_layer.adaLN_modulation.1`（及 `all_final_layer.2-1.*` 别名） |
 | 强度 | `LoraScale`；存在 `{module}.alpha` 时按 ComfyUI 语义乘以 `alpha / rank` |
 | 权重格式 | BF16 / Quanto：就地合并为 BF16（`W + strength * up @ down`）；Nunchaku SVDQ int4：保留 4-bit pack，adapter 以可加 BF16 低秩分支参与计算 |
 | 不支持 | DoRA（`{module}.dora_scale`）明确拒绝 |
 | 代价 | 切换 adapter 或 scale 会重载 DiT 并上报 `ModelLoad` |
-| 能力探测 | 首次 LoRA 请求前检查 `client.SupportsZImageLora`（对应 `QZI_FEATURE_ZIMAGE_LORA = 0x40` 与 `qzi_zimage_lora_layout()`） |
+| 能力探测 | 首次 LoRA 请求前检查 `client.SupportsZImageLora`（第七增量，`QZI_FEATURE_ZIMAGE_LORA = 0x40`）或 `client.SupportsZImageControlLora` / `SupportsZImageInpaintLora`（第八增量，`QZI_FEATURE_ZIMAGE_LORA_CONTROL = 0x80`） |
 
 ### 关键语义
 
 - **身份参考**：对齐 Wan2GP `image_refs`，支持 1–10 张带权重的参考图与编码上限。真实 CUDA 后端从纯噪声起步，用 VAE 参考 latent 与完整 Qwen3-VL 视觉塔（`<|image_pad|>` + deepstack + 图像 grid mRoPE）双条件化；DiT 采用 Wan2GP 的 4-slot joint 展开，可同时锁脸与大改服装。
 - **低显存 profile**：`auto` 按设备总显存选择预算；`high` / `balanced` / `low` / `lowest` 调整 CUDA 分配器释放阈值（默认 24 GiB，`lowest` 为 256 MiB）与参考图编码上限（768 → 512 / 384 px）。`low` / `lowest` 还启用真正的 **DiT 逐块换入换出**（mmgp block swapping）：GPU 只保留 1 层 INT8 权重，其余 31 层每步从 checkpoint 换入，DiT 显存从 6.8 GiB 降到约 0.2 GiB；输出数值等价但非逐字节一致（512² 同种子实测与 `high` 平均像素差 1.28/255、PSNR 36.2 dB，进程 GPU 峰值由 9,958 MiB 降至 3,494 MiB）；带 LoRA 时自动回退常驻。WebUI 顶栏提供 `VRAM: ...` 下拉。
-- **Z-Image LoRA**：仅纯文生图的 ComfyUI 风格 `.safetensors` 适配器，详见 [Z-Image LoRA 适配器](#z-image-lora-适配器)。
+- **Z-Image LoRA**：ComfyUI 风格 `.safetensors` 适配器，适用于文生图（第七增量）与 ControlNet / 遮罩重绘（第八增量），详见 [Z-Image LoRA 适配器](#z-image-lora-适配器)。
 - **控制图**：核心库按 **raw raster** 语义消费，不做姿态 / 边缘 / 深度估计；WebUI 负责把上传的普通照片预处理成 guide。
 - **并发**：一个 engine 同时只服务一个请求，并发会返回 `QZI_ERR_BUSY`。多调用方请用 `QziGenerationQueue` 串行分发；它提供 `Queued / Running / Done / Error / Cancelled` 状态、`WatchAsync()` 事件流、取消与重试。
 
@@ -248,7 +248,7 @@ ASP.NET Core Minimal API，Windows / Linux 同一套代码，提供 health、pre
 | Qwen21 | 宽高为 32 的倍数、`32..2048`、面积 ≤ `2048×2048`；Turbo 固定 8 步 / guidance 1.0，Base 为 steps 1..50 / guidance 1..20 |
 | Qwen21 LoRA | `lora` 必须是裸文件名（≤ 255 UTF-8 字节），`lora_scale ∈ [0.05, 4]` |
 | ZImage | 宽高为 16 的倍数、`16..2048`、面积 ≤ `2048×2048`；`checkpoint` 支持 `bf16` / `nunchaku` / `nunchaku-<pack>`，不支持 fp4；Turbo 固定 8 步、无 CFG 分支 |
-| ZImage LoRA | 仅纯文生图（ControlNet / inpaint 带 `Lora` 拒绝）；`lora` 为裸文件名（≤ 255 UTF-8 字节），在 `zimage_lora_dir` 下解析；`lora_scale ∈ [0.05, 4]`（0 = 默认 1.0），没有 `lora` 时禁止非零 scale；DoRA adapter 拒绝 |
+| ZImage LoRA | 文生图、ControlNet 与 inpaint 均可用；`lora` 为裸文件名（≤ 255 UTF-8 字节），在 `zimage_lora_dir` 下解析；`lora_scale ∈ [0.05, 4]`（0 = 默认 1.0），没有 `lora` 时禁止非零 scale；DoRA adapter 拒绝 |
 | 编辑 / ControlNet | 参考图与控制图为平面 RGB8（每边 ≤ 4096、总像素 ≤ `2048²`），mask 为单通道；`ControlType` 是描述性元数据，核心库不跑预处理器；`ControlScale ∈ [0.05, 2.0]`（默认 0.65） |
 | 通用 | prompt 非空且 ≤ 16384 UTF-8 字节，`flags` 必须为 0；`steps=0` / `guidance=0` / `lora_scale=0` 表示「用默认值 / 无 adapter」 |
 

@@ -76,24 +76,24 @@ Three ways to construct the client:
 | Z-Image Turbo (bf16 / Nunchaku int4) | `GenerateZImage(Async)` · `ZImageOptions` |
 | Z-Image ControlNet Union 2.1 | `GenerateZImageControl(Async)` · `ZImageControlOptions` |
 | Z-Image mask inpainting | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
-| Z-Image LoRA (plain t2i; bf16 / Nunchaku int4) | `GenerateZImage(Async)` · `ZImageOptions.Lora` |
+| Z-Image LoRA (t2i / ControlNet / mask inpainting; bf16 / Nunchaku int4) | `GenerateZImage(Async)` / `GenerateZImageControl(Async)` / `GenerateZImageInpaint(Async)` · `.Lora` |
 | Low-VRAM memory profiles | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
 | Serial queue / cancellation / retry / progress events | `QziGenerationQueue` |
 | Zero-copy streaming output | `WriteTo(Async)` |
 
 ### Optional capability probing
 
-The features above are additive ABI v1 exports. Probe before calling; `SupportsInpaint` requires `SupportsControlNet`.
+The features above are additive ABI v1 exports. Probe before calling; `SupportsInpaint` requires `SupportsControlNet`, `SupportsZImageControlLora` requires `SupportsControlNet` and `SupportsZImageLora`, and `SupportsZImageInpaintLora` requires `SupportsInpaint` and `SupportsZImageControlLora`.
 
 ```text
 SupportsImageEditing   SupportsControlNet       SupportsAdvancedEditing
 SupportsInpaint        SupportsIdentityReference SupportsLowVram
-SupportsZImageLora
+SupportsZImageLora     SupportsZImageControlLora SupportsZImageInpaintLora
 ```
 
 ### Z-Image LoRA adapters
 
-`ZImageOptions.Lora` / `LoraScale` attach a ComfyUI-style adapter loaded from `zimage_lora_dir` (or `QZI_ZIMAGE_LORA_DIR`) to **plain text-to-image only**:
+`ZImageOptions.Lora` / `LoraScale` attach a ComfyUI-style adapter loaded from `zimage_lora_dir` (or `QZI_ZIMAGE_LORA_DIR`) to **Z-Image text-to-image, ControlNet and mask inpainting**:
 
 ```csharp
 using GenerationResult lora = await client.GenerateZImageAsync(
@@ -107,20 +107,20 @@ using GenerationResult lora = await client.GenerateZImageAsync(
 
 | Aspect | Behavior |
 | --- | --- |
-| Scope | Plain Z-Image t2i only; `ZImageControlOptions` / `ZImageInpaintOptions` reject `Lora` |
+| Scope | Z-Image text-to-image (seventh increment) and ControlNet / mask inpainting (eighth increment); all three carry the adapter through `.Lora`, throwing `QziException(Unsupported)` when the capability is missing |
 | Validation | Bare file name (≤ 255 UTF-8 bytes) resolved in `zimage_lora_dir`; `LoraScale ∈ [0.05, 4]` (default 1.0); non-zero scale requires `Lora` |
 | Adapter keys | ComfyUI naming `[transformer.\|diffusion_model.]{layers\|noise_refiner\|context_refiner}.N.<module>.{lora_A\|lora_B}.weight` (aliases `.lora.down.weight` / `.lora.up.weight` / `.lora_down.weight` / `.lora_up.weight`); non-block projections `t_embedder.mlp.0\|2`, `x_embedder` (`all_x_embedder.2-1`), `cap_embedder.1`, `final_layer.linear`, `final_layer.adaLN_modulation.1` (and `all_final_layer.2-1.*` aliases) |
 | Strength | `LoraScale`, multiplied per module by `alpha / rank` when `{module}.alpha` is present (ComfyUI semantics) |
 | Weight formats | BF16 / Quanto: merged in place as BF16 (`W + strength * up @ down`); Nunchaku SVDQ int4: 4-bit pack retained, adapter computed as an additive BF16 low-rank branch |
 | Unsupported | DoRA (`{module}.dora_scale`) adapters are rejected explicitly |
 | Cost | Changing the adapter or scale reloads the DiT and reports a `ModelLoad` phase |
-| Probing | Check `client.SupportsZImageLora` (backed by `QZI_FEATURE_ZIMAGE_LORA = 0x40` and `qzi_zimage_lora_layout()`) before the first LoRA request |
+| Probing | Check `client.SupportsZImageLora` (seventh increment, `QZI_FEATURE_ZIMAGE_LORA = 0x40`) or `client.SupportsZImageControlLora` / `SupportsZImageInpaintLora` (eighth increment, `QZI_FEATURE_ZIMAGE_LORA_CONTROL = 0x80`) before the first LoRA request |
 
 ### Key semantics
 
 - **Identity reference**: follows Wan2GP `image_refs` with 1–10 weighted reference images. The real CUDA backend starts from pure noise and conditions on both VAE reference latents and the full Qwen3-VL vision tower (`<|image_pad|>` + deepstack + image-grid mRoPE); the DiT uses Wan2GP's 4-slot joint expansion.
 - **Low-VRAM profiles**: `auto` resolves from device VRAM; `high` / `balanced` / `low` / `lowest` adjust the CUDA allocator release threshold (24 GiB default, 256 MiB for `lowest`) and the reference encode cap (768 → 512 / 384 px). `low` / `lowest` also enable per-block DiT swapping: only one layer stays on the GPU while the other 31 stream from the checkpoint per step, reducing DiT VRAM from about 6.8 GiB to about 0.2 GiB. Output is numerically equivalent rather than byte-identical: at 512×512 with the same seed the measured drift vs `high` is 1.28/255 mean absolute pixel difference (PSNR 36.2 dB), and the process GPU peak drops from 9,958 MiB to 3,494 MiB; requests with LoRA fall back to fully resident. The WebUI exposes a `VRAM: ...` selector in the header.
-- **Z-Image LoRA**: ComfyUI-style `.safetensors` adapters for plain Z-Image text-to-image — see [Z-Image LoRA adapters](#z-image-lora-adapters).
+- **Z-Image LoRA**: ComfyUI-style `.safetensors` adapters for Z-Image text-to-image (seventh increment) as well as ControlNet / mask inpainting (eighth increment) — see [Z-Image LoRA adapters](#z-image-lora-adapters).
 - **Control images**: the core library consumes raw rasters and performs no pose / edge / depth estimation; the WebUI turns ordinary photos into guides.
 - **Concurrency**: one engine serves one request at a time; a concurrent call returns `QZI_ERR_BUSY`. Use `QziGenerationQueue` for multiple callers — it provides `Queued / Running / Done / Error / Cancelled` states, `WatchAsync()` events, cancellation and retry.
 
@@ -248,7 +248,7 @@ Rules are validated in both .NET and native layers, so clearly invalid requests 
 | Qwen21 | Width / height multiples of 32, `32..2048`, area ≤ `2048×2048`; Turbo fixed at 8 steps / guidance 1.0; Base supports steps 1..50 / guidance 1..20 |
 | Qwen21 LoRA | `lora` must be a bare file name (≤ 255 UTF-8 bytes); `lora_scale` in `[0.05, 4]` |
 | ZImage | Width / height multiples of 16, `16..2048`, area ≤ `2048×2048`; `checkpoint` supports `bf16` / `nunchaku` / `nunchaku-<pack>`; fp4 is unsupported; Turbo fixed at 8 steps with no CFG branch |
-| ZImage LoRA | Plain text-to-image only (ControlNet / inpaint reject `Lora`); `lora` is a bare file name (≤ 255 UTF-8 bytes) resolved in `zimage_lora_dir`; `lora_scale ∈ [0.05, 4]` (0 = default 1.0), non-zero scale requires `lora`; DoRA adapters are rejected |
+| ZImage LoRA | Available on text-to-image, ControlNet and inpaint; `lora` is a bare file name (≤ 255 UTF-8 bytes) resolved in `zimage_lora_dir`; `lora_scale ∈ [0.05, 4]` (0 = default 1.0), non-zero scale requires `lora`; DoRA adapters are rejected |
 | Edit / ControlNet | Reference and control images are planar RGB8 (≤ 4096 per side, ≤ `2048²` total pixels); masks are single-channel; `ControlType` is descriptive metadata; `ControlScale ∈ [0.05, 2.0]` (default 0.65) |
 | Common | Prompt non-empty and ≤ 16384 UTF-8 bytes; `flags` must be 0; `steps=0` / `guidance=0` / `lora_scale=0` mean "use default / no adapter" |
 

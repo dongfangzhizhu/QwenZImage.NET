@@ -177,15 +177,29 @@ public class WebUiControlMappingTests
     }
 
     [Fact]
-    public void Control_Rejects_ZImage_Lora_Instead_Of_Dropping_It()
+    public void Control_Accepts_ZImage_Lora_And_Gates_It_On_The_Combined_Capability()
     {
-        ArgumentException ex = Assert.Throws<ArgumentException>(() =>
+        // Eighth additive ABI v1 increment: ControlNet / inpaint accept LoRA;
+        // the mapper forwards the adapter instead of dropping it.
+        ZImageControlOptions options = Assert.IsType<ZImageControlOptions>(
             RequestMapper.ToOptions(ControlRequest(tweak: r =>
             {
                 r.Lora = "nf2-dedistill-lora.safetensors";
                 r.LoraScale = 1.0f;
             })));
-        Assert.Contains("plain text-to-image", ex.Message);
+        Assert.Equal("nf2-dedistill-lora.safetensors", options.Lora);
+        Assert.Equal(1.0f, options.LoraScale);
+
+        // Without the eighth increment the capability gate rejects the job
+        // with an actionable 400 message instead of a later engine failure.
+        string? error = WebUiCapabilities.ErrorFor(options,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: false);
+        Assert.Equal(WebUiCapabilities.ZImageLoraControlUnavailable, error);
+        Assert.Contains("ControlNet", error);
+        Assert.Null(WebUiCapabilities.ErrorFor(options,
+            true, true, true, true, supportsIdentityReference: true,
+            supportsZImageLora: true, supportsZImageLoraControl: true));
     }
 
     [Fact]

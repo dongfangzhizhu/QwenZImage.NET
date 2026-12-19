@@ -282,6 +282,10 @@ internal sealed class RegressionCase
     [JsonPropertyName("identity_refs")] public List<string>? IdentityRefs { get; set; }
     [JsonPropertyName("identity_ref_weight")] public float? IdentityRefWeight { get; set; }
     [JsonPropertyName("reference_encode_max_side")] public uint? ReferenceEncodeMaxSide { get; set; }
+    [JsonPropertyName("control_image")] public string? ControlImage { get; set; }
+    [JsonPropertyName("control_type")] public string? ControlType { get; set; }
+    [JsonPropertyName("control_scale")] public float? ControlScale { get; set; }
+    [JsonPropertyName("mask_image")] public string? MaskImage { get; set; }
 
     public GenerationOptions ToOptions() => Model switch
     {
@@ -309,8 +313,61 @@ internal sealed class RegressionCase
             Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
             Checkpoint = Checkpoint, Lora = Lora, LoraScale = LoraScale
         },
+        // Eighth additive ABI v1 increment: ControlNet / inpaint + LoRA. A
+        // control_image / mask_image path may be supplied; otherwise a
+        // deterministic built-in pattern keeps the case self-contained.
+        "zimage-control" => new ZImageControlOptions
+        {
+            Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
+            Checkpoint = Checkpoint, Lora = Lora, LoraScale = LoraScale,
+            ControlImage = LoadControlImage(),
+            ControlType = ControlType,
+            ControlScale = ControlScale ?? 0.0f
+        },
+        "zimage-inpaint" => new ZImageInpaintOptions
+        {
+            Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
+            Checkpoint = Checkpoint, Lora = Lora, LoraScale = LoraScale,
+            ControlImage = LoadControlImage(),
+            ControlType = ControlType,
+            ControlScale = ControlScale ?? 0.0f,
+            Mask = LoadMaskImage()
+        },
         _ => throw new InvalidDataException($"unknown model \"{Model}\" in case {Id}")
     };
+
+    private QziRasterImage LoadControlImage()
+    {
+        if (!string.IsNullOrWhiteSpace(ControlImage))
+            return QziRasterImage.FromPngFile(ControlImage);
+        // Deterministic 256x256 RGB gradient (no committed binary asset needed).
+        const int size = 256;
+        byte[] rgb = new byte[size * size * 3];
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                int i = (y * size + x) * 3;
+                rgb[i] = (byte)x;
+                rgb[i + 1] = (byte)y;
+                rgb[i + 2] = (byte)((x ^ y) & 0xFF);
+            }
+        }
+        return QziRasterImage.FromInterleavedRgb(rgb, size, size);
+    }
+
+    private QziRasterImage LoadMaskImage()
+    {
+        if (!string.IsNullOrWhiteSpace(MaskImage))
+            return QziRasterImage.FromPngMask(File.ReadAllBytes(MaskImage));
+        // Left half white (repaint), right half black (keep the control image).
+        const int size = 256;
+        byte[] mask = new byte[size * size];
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size / 2; x++)
+                mask[y * size + x] = 255;
+        return QziRasterImage.FromPlanar(mask, size, size, 1);
+    }
 
     public string Describe()
     {
@@ -326,6 +383,12 @@ internal sealed class RegressionCase
         {
             s.Append($" checkpoint={Checkpoint ?? "bf16"}");
             if (Lora is not null) s.Append($" lora={Lora} scale={LoraScale ?? 1.0f}");
+            if (Model is "zimage-control" or "zimage-inpaint")
+            {
+                s.Append($" control={ControlType ?? "auto"}");
+                if (ControlScale is not null) s.Append($" scale={ControlScale}");
+                if (Model == "zimage-inpaint") s.Append(" inpaint");
+            }
         }
         return s.ToString();
     }
