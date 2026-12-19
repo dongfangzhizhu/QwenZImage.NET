@@ -35,8 +35,11 @@ typedef struct stub_state {
     char   lora[QZI_LORA_NAME_MAX + 1];
     float  lora_scale;
     /* Switching between plain Z-Image and the ControlNet Union pack reloads
-     * the DiT on the real backend; mirror that phase here. */
+     * the DiT on the real backend; mirror that phase here. LoRA adapters are
+     * tracked separately from the Qwen-Image 2.1 adapter state above. */
     int    zimage_control;
+    char   zimage_lora[QZI_LORA_NAME_MAX + 1];
+    float  zimage_lora_scale;
     /* Snapshot of the process-wide QZI_* config as seen at create time, so a
      * reference engine behaves like the real one: changing the environment
      * afterwards must not change this engine's output. */
@@ -93,7 +96,8 @@ static uint64_t config_fingerprint(const qzi_engine_config *config)
 {
     static const char *const names[] = {
         "QZI_CONFIG", "QZI_QWEN21_DIR", "QZI_ZIMAGE_DIR",
-        "QZI_QWEN21_LORA_DIR", "QZI_ZIMAGE_NUNCHAKU_DIR",
+        "QZI_QWEN21_LORA_DIR", "QZI_ZIMAGE_LORA_DIR",
+        "QZI_ZIMAGE_NUNCHAKU_DIR",
         "QZI_ZIMAGE_CONTROL_DIR", "QZI_ZIMAGE_DIT_DIR",
         "QZI_ZIMAGE_VAE_DIR", "QZI_ZIMAGE_TEXT_DIR",
         "QZI_ZIMAGE_TOKENIZER_PATH", "QZI_MODEL_CACHE"
@@ -568,6 +572,7 @@ static qzi_status stub_generate_zimage_impl(void *context,
                                             const qzi_zimage_request *base,
                                             const qzi_zimage_control_request *control,
                                             const qzi_zimage_inpaint_request *inpaint,
+                                            const qzi_zimage_lora_request *lora_req,
                                             const qzi_callbacks *callbacks,
                                             qzi_image *out_image,
                                             char *error, size_t error_cap)
@@ -577,12 +582,19 @@ static qzi_status stub_generate_zimage_impl(void *context,
     uint8_t *rgb, *png;
     size_t png_size = 0;
     /* An inpaint request embeds the ordinary ControlNet request, so every
-     * downstream path sees one unified `control_eff` pointer. */
+     * downstream path sees one unified `control_eff` pointer. A LoRA request
+     * is only ever a plain t2i request (no control / inpaint combination). */
     const qzi_zimage_control_request *control_eff =
         control ? control : (inpaint ? &inpaint->base : NULL);
-    const qzi_zimage_request *request = control_eff ? &control_eff->base : base;
+    const qzi_zimage_request *request =
+        control_eff ? &control_eff->base
+        : lora_req ? &lora_req->base : base;
+    const char *lora = (lora_req && lora_req->lora) ? lora_req->lora : "";
+    float lora_scale = lora_req ? lora_req->lora_scale : 0.0f;
     int switched = (s->resident != QZI_MODEL_ZIMAGE) ||
-                   s->zimage_control != (control_eff != NULL);
+                   s->zimage_control != (control_eff != NULL) ||
+                   strcmp(s->zimage_lora, lora) != 0 ||
+                   s->zimage_lora_scale != lora_scale;
     double start = qzi_now_seconds();
     uint64_t tag = 0x5A494D4147ULL ^
                    qzi_fnv1a(request->checkpoint ? request->checkpoint : "bf16") ^
@@ -592,6 +604,7 @@ static qzi_status stub_generate_zimage_impl(void *context,
      * call the backend directly with a bogus control_width / mask_width). */
     status = inpaint ? qzi_validate_zimage_inpaint(inpaint, error, error_cap)
              : control_eff ? qzi_validate_zimage_control(control_eff, error, error_cap)
+             : lora_req ? qzi_validate_zimage_lora(lora_req, error, error_cap)
              : qzi_validate_zimage(request, error, error_cap);
     if (status != QZI_OK) return status;
     if (!s->zimage_dir) {
@@ -622,6 +635,15 @@ static qzi_status stub_generate_zimage_impl(void *context,
         tag ^= (uint64_t)inpaint->mask_width << 32 ^
                (uint64_t)inpaint->mask_height;
     }
+    if (lora_req && lora_req->lora && *lora_req->lora) {
+        /* Plain t2i without an adapter keeps the historical tag; an adapter
+         * and its strength must each change the bytes without a GPU. */
+        tag ^= 0x5A4C4F524131ULL; /* "ZLORA1" */
+        tag ^= qzi_fnv1a(lora_req->lora) * 0x9E3779B97F4A7C15ULL;
+        tag ^= float_bits(lora_req->lora_scale) * 0xBF58476D1CE4E5B9ULL;
+        tag ^= (uint64_t)lora_req->base.width << 32 ^
+               (uint64_t)lora_req->base.height;
+    }
     /* Turbo: fixed 8-step schedule, no user-supplied steps/guidance.
      * Inpainting VAE-encodes twice (control image + masked source), so the
      * reference backend reports two "image encode" stages just like the real
@@ -631,6 +653,8 @@ static qzi_status stub_generate_zimage_impl(void *context,
                         error_cap);
     if (status != QZI_OK) return status;
     s->zimage_control = control_eff != NULL;
+    snprintf(s->zimage_lora, sizeof(s->zimage_lora), "%s", lora);
+    s->zimage_lora_scale = lora_scale;
 
     rgb = make_pixels(request->prompt, (uint32_t)request->width,
                       (uint32_t)request->height, 3u, request->seed, tag,
@@ -656,8 +680,8 @@ static qzi_status stub_generate_zimage(void *context,
                                       qzi_image *out_image,
                                       char *error, size_t error_cap)
 {
-    return stub_generate_zimage_impl(context, request, NULL, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return stub_generate_zimage_impl(context, request, NULL, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 static qzi_status stub_generate_zimage_control(void *context,
@@ -666,8 +690,8 @@ static qzi_status stub_generate_zimage_control(void *context,
                                               qzi_image *out_image,
                                               char *error, size_t error_cap)
 {
-    return stub_generate_zimage_impl(context, NULL, request, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return stub_generate_zimage_impl(context, NULL, request, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 static qzi_status stub_generate_zimage_inpaint(void *context,
@@ -676,8 +700,18 @@ static qzi_status stub_generate_zimage_inpaint(void *context,
                                                qzi_image *out_image,
                                                char *error, size_t error_cap)
 {
-    return stub_generate_zimage_impl(context, NULL, NULL, request, callbacks,
-                                     out_image, error, error_cap);
+    return stub_generate_zimage_impl(context, NULL, NULL, request, NULL,
+                                     callbacks, out_image, error, error_cap);
+}
+
+static qzi_status stub_generate_zimage_lora(void *context,
+                                            const qzi_zimage_lora_request *request,
+                                            const qzi_callbacks *callbacks,
+                                            qzi_image *out_image,
+                                            char *error, size_t error_cap)
+{
+    return stub_generate_zimage_impl(context, NULL, NULL, NULL, request,
+                                     callbacks, out_image, error, error_cap);
 }
 
 const qzi_backend qzi_reference_vtable = {
@@ -695,7 +729,8 @@ const qzi_backend qzi_reference_vtable = {
     stub_generate_qwen21_edit_ex,
     stub_generate_zimage_inpaint,
     stub_generate_qwen21_identity_ref,
-    stub_set_memory_profile
+    stub_set_memory_profile,
+    stub_generate_zimage_lora
 };
 
 /* The vtable's context pointer must be per-engine, not a global: qzi.c copies

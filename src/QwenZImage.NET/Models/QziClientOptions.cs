@@ -28,6 +28,13 @@ public sealed class QziClientOptions
     public string? Qwen21LoraDirectory { get; init; }
 
     /// <summary>
+    /// Directory holding Z-Image LoRA adapters (bare file names). Scoped as
+    /// <c>QZI_ZIMAGE_LORA_DIR</c> around engine creation, the same way as
+    /// <see cref="Qwen21LoraDirectory"/>.
+    /// </summary>
+    public string? ZImageLoraDirectory { get; init; }
+
+    /// <summary>
     /// Directory holding Z-Image Nunchaku / SVDQuant int4 repacks. Scoped as
     /// <c>QZI_ZIMAGE_NUNCHAKU_DIR</c> around engine creation.
     /// </summary>

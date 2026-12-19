@@ -58,6 +58,7 @@ typedef struct qzen_state {
     char zimage_dir[QZEN_PATH_CAP];
     char zimage_nunchaku_dir[QZEN_PATH_CAP];
     char zimage_control_dir[QZEN_PATH_CAP];  /* ControlNet Union 2.1 weights */
+    char zimage_lora_dir[QZEN_PATH_CAP];     /* Z-Image LoRA adapters */
     /* Optional per-component Z-Image paths (empty = derive from zimage_dir). */
     char zimage_dit_dir[QZEN_PATH_CAP];
     char zimage_vae_dir[QZEN_PATH_CAP];
@@ -102,6 +103,9 @@ typedef struct qzen_state {
     char z_pack_file[QZEN_PATH_CAP];
     char z_pack_id[64];
     int  z_pack;                /* 0 none, -1 bf16, 1 nunchaku resident */
+    /* Z-Image LoRA adapter merged into the resident DiT ("" = none). */
+    char  z_lora_resident[QZI_LORA_NAME_MAX + 1];
+    float z_lora_scale_resident;
     qzen_zimage_pipeline *zpipe;
     int  z_text_resident;
     /* ControlNet Union weights and the DiT they were uploaded to. Releasing
@@ -592,6 +596,8 @@ static void release_zimage(qzen_state *s)
     s->z_text_resident = 0;
     s->z_pack = 0;
     s->z_pack_id[0] = '\0';
+    s->z_lora_resident[0] = '\0';
+    s->z_lora_scale_resident = 0.0f;
     if (s->z_vae_model) {
         qzen_zvae_free(s->z_vae_model);
         s->z_vae_model = NULL;
@@ -1127,6 +1133,8 @@ static qzi_status qzen_init(void **out_context,
      * publishes in a create-scoped environment block. */
     copy_path(s->zimage_control_dir, sizeof(s->zimage_control_dir),
               qzen_config_field(&file, "zimage_control_dir"));
+    copy_path(s->zimage_lora_dir, sizeof(s->zimage_lora_dir),
+              qzen_config_field(&file, "zimage_lora_dir"));
     s->device_id = config->device_id;
     /* Default to the historical budget so existing behaviour is byte-identical
      * when QZI_MEMORY_PROFILE is unset: 24 GiB pool threshold, 768 encode cap,
@@ -1834,6 +1842,7 @@ static qzi_status qzen_generate_zimage_impl(void *context,
                                        const qzi_zimage_request *base,
                                        const qzi_zimage_control_request *control,
                                        const qzi_zimage_inpaint_request *inpaint,
+                                       const qzi_zimage_lora_request *lora_req,
                                        const qzi_callbacks *callbacks,
                                        qzi_image *out_image,
                                        char *error, size_t error_cap)
@@ -1843,7 +1852,8 @@ static qzi_status qzen_generate_zimage_impl(void *context,
      * orchestration below, and the plain ControlNet path stays byte-identical. */
     const qzi_zimage_control_request *control_eff =
         control ? control : (inpaint ? &inpaint->base : NULL);
-    const qzi_zimage_request *request = control_eff ? &control_eff->base : base;
+    const qzi_zimage_request *request =
+        control_eff ? &control_eff->base : lora_req ? &lora_req->base : base;
     qzen_state *s = (qzen_state *)context;
     progress_bridge bridge = {callbacks, qzi_now_seconds(), 0};
     char local[QZEN_ERR_CAP] = "";
@@ -1864,6 +1874,38 @@ static qzi_status qzen_generate_zimage_impl(void *context,
     } else if (control_eff) {
         status = qzi_validate_zimage_control(control_eff, error, error_cap);
         if (status != QZI_OK) return status;
+    } else if (lora_req) {
+        status = qzi_validate_zimage_lora(lora_req, error, error_cap);
+        if (status != QZI_OK) return status;
+    }
+
+    /* Resolve the Z-Image LoRA adapter before loading multi-GB weights: a bad
+     * name, an unconfigured directory or a missing file fails immediately. */
+    const char *lora = lora_req && lora_req->lora && *lora_req->lora
+                           ? lora_req->lora : "";
+    const float lora_scale = *lora
+        ? (lora_req->lora_scale > 0.0f ? lora_req->lora_scale : 1.0f) : 0.0f;
+    char lora_path[QZEN_PATH_CAP] = "";
+    if (*lora) {
+        if (!adapter_name_is_bare(lora)) {
+            qzi_set_error_fmt(error, error_cap, "invalid Z-Image adapter name \"%s\"",
+                              lora);
+            return QZI_ERR_INVALID_ARGUMENT;
+        }
+        if (!*s->zimage_lora_dir) {
+            qzi_set_error(error, error_cap,
+                "zimage_lora_dir is not configured (see QwenZImage.config.json)");
+            return QZI_ERR_NOT_CONFIGURED;
+        }
+        if (!join_path(lora_path, sizeof(lora_path), s->zimage_lora_dir, lora)) {
+            qzi_set_error(error, error_cap, "the Z-Image LoRA path is too long");
+            return QZI_ERR_ENGINE;
+        }
+        if (!is_regular(lora_path)) {
+            qzi_set_error_fmt(error, error_cap,
+                              "Z-Image LoRA adapter not found: %s", lora_path);
+            return QZI_ERR_NOT_CONFIGURED;
+        }
     }
 
     char previous_id[64];
@@ -1878,8 +1920,13 @@ static qzi_status qzen_generate_zimage_impl(void *context,
              *s->z_pack_file ? s->z_pack_file : s->z_dit);
     snprintf(pack_id, sizeof(pack_id), "%s", s->z_pack_id);
     const int want_pack = *s->z_pack_file ? 1 : -1;
+    /* Adapters are merged into the resident weights in place (and Nunchaku
+     * layers keep extra device tensors), so a changed adapter name or scale
+     * forces a fresh DiT load, exactly like a pack switch. */
+    const int lora_changed = strcmp(s->z_lora_resident, lora) != 0 ||
+                             s->z_lora_scale_resident != lora_scale;
     if (!s->zpipe || s->z_pack != want_pack ||
-        strcmp(previous_id, pack_id) != 0) {
+        strcmp(previous_id, pack_id) != 0 || lora_changed) {
         /* Preserve the 7.8 GiB Z-Image text encoder across bf16 <-> nunchaku
          * DiT switches instead of reloading it from disk (~60-79 s saved). */
         qzen_ztext_model *saved_text = NULL;
@@ -1908,6 +1955,19 @@ static qzi_status qzen_generate_zimage_impl(void *context,
         }
         s->z_pack = want_pack;
         snprintf(s->z_pack_id, sizeof(s->z_pack_id), "%s", pack_id);
+        if (*lora) {
+            local[0] = '\0';
+            if (!qzen_zpipe_apply_lora(s->zpipe, lora_path, lora_scale,
+                                       local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap, "zimage LoRA: %s", local);
+                /* Merging mutates resident weights: never keep a half-applied
+                 * DiT around for the next request. */
+                release_zimage(s);
+                return QZI_ERR_ENGINE;
+            }
+        }
+        snprintf(s->z_lora_resident, sizeof(s->z_lora_resident), "%s", lora);
+        s->z_lora_scale_resident = lora_scale;
     }
     s->resident = QZI_MODEL_ZIMAGE;
 
@@ -2196,8 +2256,8 @@ static qzi_status qzen_generate_zimage(void *context,
                                        qzi_image *out_image,
                                        char *error, size_t error_cap)
 {
-    return qzen_generate_zimage_impl(context, request, NULL, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_zimage_impl(context, request, NULL, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 static qzi_status qzen_generate_zimage_control(
@@ -2207,8 +2267,8 @@ static qzi_status qzen_generate_zimage_control(
                                        qzi_image *out_image,
                                        char *error, size_t error_cap)
 {
-    return qzen_generate_zimage_impl(context, NULL, request, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_zimage_impl(context, NULL, request, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 static qzi_status qzen_generate_zimage_inpaint(
@@ -2218,8 +2278,19 @@ static qzi_status qzen_generate_zimage_inpaint(
                                        qzi_image *out_image,
                                        char *error, size_t error_cap)
 {
-    return qzen_generate_zimage_impl(context, NULL, NULL, request, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_zimage_impl(context, NULL, NULL, request, NULL,
+                                     callbacks, out_image, error, error_cap);
+}
+
+static qzi_status qzen_generate_zimage_lora(
+                                       void *context,
+                                       const qzi_zimage_lora_request *request,
+                                       const qzi_callbacks *callbacks,
+                                       qzi_image *out_image,
+                                       char *error, size_t error_cap)
+{
+    return qzen_generate_zimage_impl(context, NULL, NULL, NULL, request,
+                                     callbacks, out_image, error, error_cap);
 }
 
 /* ------------------------------------------------- vtable: health / unload */
@@ -2340,7 +2411,8 @@ static const qzi_backend qzen_vtable = {
     qzen_generate_qwen21_edit_ex,
     qzen_generate_zimage_inpaint,
     qzen_generate_qwen21_identity_ref,
-    qzen_set_memory_profile
+    qzen_set_memory_profile,
+    qzen_generate_zimage_lora
 };
 
 const qzi_backend *qzi_real_backend(void)

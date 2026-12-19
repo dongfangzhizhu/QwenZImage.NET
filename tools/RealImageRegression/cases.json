@@ -71,6 +71,40 @@
     "checkpoint": "bf16"
   },
   {
+    "id": "zimage-bf16-lora-512",
+    "model": "zimage",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "checkpoint": "bf16",
+    "lora": "nf2-dedistill-lora.safetensors",
+    "lora_scale": 1.0
+  },
+  {
+    "id": "zimage-bf16-lora-half-512",
+    "model": "zimage",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "checkpoint": "bf16",
+    "lora": "nf2-dedistill-lora.safetensors",
+    "lora_scale": 0.5
+  },
+  {
+    "id": "zimage-bf16-lora-alpha32-512",
+    "model": "zimage",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "checkpoint": "bf16",
+    "lora": "nf2-dedistill-lora-alpha32.safetensors",
+    "lora_scale": 1.0,
+    "compare_with": "zimage-bf16-lora-half-512"
+  },
+  {
     "id": "zimage-bf16-1024",
     "model": "zimage",
     "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
@@ -87,6 +121,17 @@
     "height": 512,
     "seed": 42,
     "checkpoint": "nunchaku-r32"
+  },
+  {
+    "id": "zimage-nunchaku-r32-lora-512",
+    "model": "zimage",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "checkpoint": "nunchaku-r32",
+    "lora": "nf2-dedistill-lora.safetensors",
+    "lora_scale": 1.0
   },
   {
     "id": "zimage-nunchaku-r256-512",

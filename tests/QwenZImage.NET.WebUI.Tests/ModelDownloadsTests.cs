@@ -61,7 +61,7 @@ public class ModelDownloadsTests : IDisposable
     public void Every_Url_Is_A_WanGP_HuggingFace_Resolve_Main_Link()
     {
         IReadOnlyList<ModelGroup> groups = ModelManifest.Groups;
-        Assert.Equal(6, groups.Count);
+        Assert.Equal(7, groups.Count);
         Assert.Equal(groups.Count, groups.Select(g => g.Id).Distinct().Count());
 
         ModelFile[] files = groups.SelectMany(g => g.Files).ToArray();
@@ -82,7 +82,8 @@ public class ModelDownloadsTests : IDisposable
         }
         Assert.All(groups, g => Assert.Contains(g.ConfigKey,
             new[] { "qwen21_dir", "qwen21_lora_dir", "zimage_dir",
-                    "zimage_nunchaku_dir", "zimage_control_dir", "preprocess_dir" }));
+                    "zimage_nunchaku_dir", "zimage_control_dir", "zimage_lora_dir",
+                    "preprocess_dir" }));
     }
 
     [Fact]
@@ -124,7 +125,7 @@ public class ModelDownloadsTests : IDisposable
         using (downloads)
         {
             ModelCatalogSnapshot snapshot = catalog.Snapshot();
-            Assert.Equal(6, snapshot.Groups.Count);
+            Assert.Equal(7, snapshot.Groups.Count);
             Assert.Equal(_configPath, snapshot.ConfigPath);
             Assert.Equal(_configPath, snapshot.ConfigTargetPath);
             Assert.True(snapshot.ConfigExists);
@@ -260,7 +261,7 @@ public class ModelDownloadsTests : IDisposable
             Assert.False(preview.Applied);
             Assert.Null(preview.BackupPath);
             Assert.Equal(before, File.ReadAllText(_configPath));
-            Assert.Equal(6, preview.Keys.Count);
+            Assert.Equal(7, preview.Keys.Count);
             Assert.True(preview.RestartRequired);
 
             ModelConfigApplyResult applied = ModelConfigWriter.Run(config, catalog, apply: true);

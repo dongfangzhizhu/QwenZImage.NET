@@ -115,6 +115,7 @@ public sealed class WebUiConfig
             Qwen21LoraDirectory = baseline.Qwen21LoraDirectory,
             ZImageNunchakuDirectory = baseline.ZImageNunchakuDirectory,
             ZImageControlDirectory = baseline.ZImageControlDirectory,
+            ZImageLoraDirectory = baseline.ZImageLoraDirectory,
             ZImageDitDirectory = baseline.ZImageDitDirectory,
             ZImageVaeDirectory = baseline.ZImageVaeDirectory,
             ZImageTextDirectory = baseline.ZImageTextDirectory,

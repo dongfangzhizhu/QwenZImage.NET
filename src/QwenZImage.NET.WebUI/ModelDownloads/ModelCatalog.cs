@@ -61,6 +61,7 @@ public sealed class ModelCatalog
         roots["zimage_dir"] = Resolve(config, options.ZImageDirectory, QziConfig.ZImageDirectoryVariable);
         roots["zimage_nunchaku_dir"] = Resolve(config, options.ZImageNunchakuDirectory, QziConfig.NunchakuDirectoryVariable);
         roots["zimage_control_dir"] = Resolve(config, options.ZImageControlDirectory, QziConfig.ZImageControlDirectoryVariable);
+        roots["zimage_lora_dir"] = Resolve(config, options.ZImageLoraDirectory, QziConfig.ZImageLoraDirectoryVariable);
         roots["preprocess_dir"] = Resolve(config, preprocessDirectory, QziConfig.PreprocessDirectoryVariable);
         _roots = roots;
     }

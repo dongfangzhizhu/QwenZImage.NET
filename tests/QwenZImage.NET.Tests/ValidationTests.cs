@@ -149,6 +149,55 @@ public class ValidationTests
     }
 
     [Fact]
+    public void ZImage_Lora_Rules()
+    {
+        Assert.Equal(1.0f, ZImage().EffectiveLoraScale);
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { LoraScale = 2.0f }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { Lora = "../escape.safetensors" }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { Lora = "a/b.safetensors" }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { Lora = "a.safetensors", LoraScale = 5.0f }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { Lora = "a.safetensors", LoraScale = 0.01f }));
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            ZImage() with { Lora = new string('a', RequestValidator.MaxLoraNameBytes + 1) }));
+
+        RequestValidator.Validate(ZImage() with { Lora = "nf2-dedistill-lora.safetensors" });
+        RequestValidator.Validate(ZImage() with { Lora = "a.safetensors", LoraScale = 0.05f });
+        RequestValidator.Validate(ZImage() with { Lora = "a.safetensors", LoraScale = 4.0f });
+    }
+
+    [Fact]
+    public void ZImage_Lora_Is_Rejected_On_ControlNet_And_Inpaint()
+    {
+        QziRasterImage controlImage = QziRasterImage.FromPlanar(new byte[3 * 2 * 2], 2, 2, 3);
+        ZImageControlOptions control = new()
+        {
+            Prompt = "a fox", Width = 64, Height = 64,
+            ControlImage = controlImage,
+            Lora = "a.safetensors"
+        };
+        ArgumentException ex = Assert.Throws<ArgumentException>(
+            () => RequestValidator.Validate(control));
+        Assert.Contains("plain text-to-image", ex.Message);
+        // The main dispatcher must reach the same rejection.
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(
+            (GenerationOptions)control));
+
+        ZImageInpaintOptions inpaint = new()
+        {
+            Prompt = "a fox", Width = 64, Height = 64,
+            ControlImage = controlImage,
+            Mask = QziRasterImage.SolidMask(2, 2, 255),
+            Lora = "a.safetensors"
+        };
+        Assert.Throws<ArgumentException>(() => RequestValidator.Validate(inpaint));
+    }
+
+    [Fact]
     public void Prompt_Limit_Is_In_Utf8_Bytes()
     {
         Assert.Throws<ArgumentException>(() => RequestValidator.Validate(

@@ -145,12 +145,14 @@ public class QziConfigTests : IDisposable
     {
         QziConfig config = Write("""
             { "qwen21_lora_dir": "/packs/loras",
+              "zimage_lora_dir": "/packs/zimage-loras",
               "zimage_nunchaku_dir": "/packs/svdq",
               "zimage_control_dir": "/packs/control-union" }
             """);
 
         QziClientOptions options = config.ToClientOptions();
         Assert.Equal("/packs/loras", options.Qwen21LoraDirectory);
+        Assert.Equal("/packs/zimage-loras", options.ZImageLoraDirectory);
         Assert.Equal("/packs/svdq", options.ZImageNunchakuDirectory);
         Assert.Equal("/packs/control-union", options.ZImageControlDirectory);
     }
@@ -163,11 +165,13 @@ public class QziConfigTests : IDisposable
         // must survive all the way into QziClientOptions.
         QziConfig config = new QziConfig()
             .With("qwen21_lora_dir", "/overridden/loras")
+            .With("zimage_lora_dir", "/overridden/zimage-loras")
             .With("zimage_nunchaku_dir", "/overridden/svdq")
             .With("zimage_control_dir", "/overridden/control-union");
 
         QziClientOptions options = config.ToClientOptions();
         Assert.Equal("/overridden/loras", options.Qwen21LoraDirectory);
+        Assert.Equal("/overridden/zimage-loras", options.ZImageLoraDirectory);
         Assert.Equal("/overridden/svdq", options.ZImageNunchakuDirectory);
         Assert.Equal("/overridden/control-union", options.ZImageControlDirectory);
     }
@@ -186,6 +190,24 @@ public class QziConfigTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable(QziConfig.LoraDirectoryVariable, original);
+        }
+    }
+
+    [Fact]
+    public void ZImage_Lora_Environment_Override_Wins_Over_The_File()
+    {
+        Write("""{ "zimage_lora_dir": "/from-file/zimage-loras" }""");
+        string? original = Environment.GetEnvironmentVariable(QziConfig.ZImageLoraDirectoryVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(QziConfig.ZImageLoraDirectoryVariable,
+                                               "/from-env/zimage-loras");
+            QziClientOptions options = QziClientOptions.FromConfig(_path);
+            Assert.Equal("/from-env/zimage-loras", options.ZImageLoraDirectory);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(QziConfig.ZImageLoraDirectoryVariable, original);
         }
     }
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using QwenZImage.NET.WebUI;
 using Xunit;
 
@@ -77,13 +78,56 @@ public class WebUiConfigTests : IDisposable
         string path = Path.Combine(_dir, "with-loras.json");
         File.WriteAllText(path, """
             { "qwen21_lora_dir": "/webui/loras",
+              "zimage_lora_dir": "/webui/zimage-loras",
               "zimage_nunchaku_dir": "/webui/svdq" }
             """);
 
         WebUiConfig config = WebUiConfig.FromEnvironment(_dir, ["--config", path]);
         Assert.Equal("/webui/loras", config.ClientOptions.Qwen21LoraDirectory);
+        Assert.Equal("/webui/zimage-loras", config.ClientOptions.ZImageLoraDirectory);
         Assert.Equal("/webui/svdq", config.ClientOptions.ZImageNunchakuDirectory);
         Assert.Equal(path, config.ConfigPath);
+    }
+
+    [Fact]
+    public void WebUI_Maps_ZImage_Lora_On_Plain_Requests()
+    {
+        GenerateRequest request = new()
+        {
+            Model = "zimage", Prompt = "a red fox", Width = 64, Height = 64,
+            Checkpoint = "nunchaku", Lora = "nf2-dedistill-lora.safetensors",
+            LoraScale = 1.5f
+        };
+        ZImageOptions options = Assert.IsType<ZImageOptions>(RequestMapper.ToOptions(request));
+        Assert.Equal("nf2-dedistill-lora.safetensors", options.Lora);
+        Assert.Equal(1.5f, options.LoraScale);
+        Assert.Equal("nunchaku", options.Checkpoint);
+    }
+
+    [Fact]
+    public void WebUI_Rejects_ZImage_Lora_When_Capability_Missing()
+    {
+        ZImageOptions lora = new()
+        {
+            Prompt = "a red fox", Width = 64, Height = 64,
+            Lora = "nf2-dedistill-lora.safetensors"
+        };
+        string? error = WebUiCapabilities.ErrorFor(lora, true, true, true, true,
+            supportsIdentityReference: true, supportsZImageLora: false);
+        Assert.Equal(WebUiCapabilities.ZImageLoraUnavailable, error);
+        Assert.Contains("Z-Image LoRA", error);
+        Assert.Null(WebUiCapabilities.ErrorFor(lora, true, true, true, true, true,
+            supportsZImageLora: true));
+        // Plain Z-Image without an adapter never needs the capability.
+        Assert.Null(WebUiCapabilities.ErrorFor(lora with { Lora = null },
+            true, true, true, true, true, supportsZImageLora: false));
+
+        // /api/health exposes the literal flag built in Program.cs.
+        string json = JsonSerializer.Serialize(
+            new { supports_zimage_lora = true }, WebUiJson.Options);
+        using JsonDocument doc = JsonDocument.Parse(json);
+        Assert.True(doc.RootElement.GetProperty("supports_zimage_lora").GetBoolean());
+        Assert.False(new WebUiEngineHealth().SupportsZImageLora);
     }
 
     [Fact]

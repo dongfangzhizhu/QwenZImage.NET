@@ -165,8 +165,17 @@ WebUI 等价字段见 [WEBUI.md](WEBUI.md)（`identity_refs` / `identity_ref_wei
 | `Width` / `Height` | 1024 / 1024 | **16 的倍数**，正数，`≤ 2048`，面积 `≤ 2048×2048` |
 | `Checkpoint` | `"bf16"` | `null` / `""` / `"bf16"`（默认）、`"nunchaku"`，或以 `"nunchaku-"` 开头的 pack id（如 `"nunchaku-r256"`） |
 | 不支持的 checkpoint | — | 任何含 `fp4` 的 id（**大小写不敏感**，如 `svdq-fp4-r256`、`SVDQ-FP4-r256`）以及未知值 → 托管侧 `ArgumentException`，native 侧 `QZI_ERR_UNSUPPORTED`（引擎只解码 int4）。两侧用同一套大小写无关判定 |
+| `Lora` | `null` | **裸文件名**，UTF-8 字节数 ≤ **255**（`QZI_LORA_NAME_MAX`）；禁止 `/`、`\`、`:`、`..` 与控制字符（`< 0x20`、`0x7f`）；在 `zimage_lora_dir` 中解析。**仅纯文生图**：`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被托管与 native 两侧拒绝（不静默丢弃） |
+| `LoraScale` | `null` → `1.0` | 必须有限（非 NaN / Inf）且在 `0.05..4`；**没有 `Lora` 却设置 `LoraScale` 会报错**。托管侧在没有 LoRA 时向 native 发送 `0.0f` sentinel |
 
-Z-Image Turbo 使用**固定 8 步调度、无 CFG 分支**，因此请求中**没有** `steps`、`guidance`、`negative_prompt` 字段——这不是遗漏，而是模型本身的约束。对应 native 结构体 `qzi_zimage_request`。
+Z-Image Turbo 使用**固定 8 步调度、无 CFG 分支**，因此请求中**没有** `steps`、`guidance`、`negative_prompt` 字段——这不是遗漏，而是模型本身的约束。对应 native 结构体 `qzi_zimage_request`；带 LoRA 时使用第七个 ABI v1 增量结构体 `qzi_zimage_lora_request`（嵌入普通请求 + `lora` + `lora_scale`），入口 `qzi_generate_zimage_lora()`，`.NET` 侧 `GenerateZImageAsync()` 直接按 `Lora` 是否为空分派；老 native 库缺该导出时 `SupportsZImageLora == false`，带 LoRA 调用抛 `QziException(QziStatus.Unsupported)`。
+
+### Z-Image LoRA（第七个 ABI v1 增量）
+
+- **权重兼容**：BF16 / Quanto INT8 层的 adapter 在加载时合并进宿主 BF16 权重（`W' = W + scale · up @ down`，F32 计算后舍入回 BF16）；Nunchaku SVDQ int4 层保持 4-bit pack 不变，adapter 作为可加的 BF16 低秩分支逐层参与计算（`to_q` / `to_k` 与权重同一套 RoPE 行重排）。`bf16` / `nunchaku` / `nunchaku-r*` 均可用。
+- **键名**：遵循 WanGP / ComfyUI Z-Image 命名 —— `transformer.{layers|noise_refiner|context_refiner}.N.{attention.to_q|to_k|to_v|to_out.0, feed_forward.w1|w2|w3, adaLN_modulation.0}.{lora_A|lora_B}.weight`，兼容可选的 `diffusion_model.` 前缀与 `.lora.down.weight` / `.lora.up.weight`、`.lora_down.weight` / `.lora_up.weight` 别名。只识别形状与宿主层一致的 `[rank, in]` / `[out, rank]` 对；张量 dtype 支持 BF16 / F16 / F32（INT8 等明确拒绝），不读取 `.alpha`（与 ComfyUI 的 LoRA 加载按文件内无 alpha 时系数 1.0 一致）。
+- **显存与重载**：adapter 合并后 DiT 常驻状态即带该 adapter，**切换 adapter、改变 scale、去掉 LoRA 都触发 DiT 重载**（`"model load"` phase；512² BF16 实测加载 55 s → 带 270 投影合并 67 s）。`low` / `lowest` 块换出对带 LoRA 的 Z-Image 请求同样回退常驻。
+- **只支持文生图**：ControlNet / inpaint 入口不接受 LoRA，带 `Lora` 的请求在参数校验阶段即被拒绝；典型 Z-Image LoRA 为 `nf2-dedistill-lora.safetensors`（NitroFusion2 de-distill，rank 64，270 个投影）。
 
 ### 逐组件替换（引擎配置，不是请求字段）
 

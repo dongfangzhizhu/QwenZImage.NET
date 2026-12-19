@@ -77,6 +77,7 @@ public static class ModelManifest
     private const string Qwen21Repo = "DeepBeepMeep/Qwen_image_2";
     private const string IdeogramRepo = "DeepBeepMeep/Ideogram4";
     private const string ZImageRepo = "DeepBeepMeep/Z-Image";
+    private const string NitroFusionRepo = "ChenDY/NitroFusion2";
     private const string Wan21Repo = "DeepBeepMeep/Wan2.1";
 
     private static readonly string Qwen21EncoderFolder = "Qwen3-VL-8B-Instruct";
@@ -290,6 +291,23 @@ public static class ModelManifest
                         Variants: [V("default", "TXT · 1.67 MB", Hf(ZImageRepo, ZImageEncoderFolder + "/merges.txt"), 1671853)]),
                 ],
                 Note: "WanGP sources: defaults/z_image.json and z_image_handler.py::query_model_files()."),
+
+            // ------------------------------------------------- Z-Image LoRAs
+            new ModelGroup(
+                "zimage-loras", "Z-Image LoRA adapters", "zimage_lora_dir",
+                QziConfig.ZImageLoraDirectoryVariable, "models/zimage/loras", ModelPathKind.Directory,
+                "Optional LoRA adapters merged into the Z-Image DiT on plain text-to-image requests " +
+                "(ControlNet and inpaint reject them). The engine resolves a bare file name inside this directory.",
+                Optional: true,
+                Files:
+                [
+                    new ModelFile(
+                        "zimage.lora.nf2-dedistill", "NitroFusion2 de-distill", "nf2-dedistill-lora.safetensors",
+                        "NitroFusion2 de-distillation LoRA (rank 64, BF16); used by the NitroFusion2 1/2-step ComfyUI workflows.",
+                        Required: false,
+                        Variants: [V("default", "BF16 · 381.6 MB", Hf(NitroFusionRepo, "nf2-dedistill-lora.safetensors"), 381553336)]),
+                ],
+                Note: "Not shipped by WanGP; upstream Hugging Face repo https://huggingface.co/ChenDY/NitroFusion2 (the ComfyUI_Z-Image-V6 NitroFusion2 workflows load it by this exact file name)."),
 
             // ------------------------------------------------- Nunchaku int4
             new ModelGroup(

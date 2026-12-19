@@ -212,6 +212,18 @@ public class ZImageInpaintMappingTests
         Assert.Equal(0.65f, control.ControlScale);
     }
 
+    [Fact]
+    public void Inpaint_Rejects_ZImage_Lora_Instead_Of_Dropping_It()
+    {
+        ArgumentException ex = Assert.Throws<ArgumentException>(() =>
+            RequestMapper.ToOptions(InpaintRequest(tweak: r =>
+            {
+                r.Lora = "nf2-dedistill-lora.safetensors";
+                r.LoraScale = 1.0f;
+            })));
+        Assert.Contains("plain text-to-image", ex.Message);
+    }
+
     // --------------------------------------------------------------- helpers
 
     /// <summary>Builds a minimal non-interlaced 8-bit PNG with filter 0 rows.</summary>

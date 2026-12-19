@@ -45,6 +45,12 @@ internal static unsafe partial class NativeMethods
     /// </summary>
     internal const uint FeatureLowVram = 0x20u;
 
+    /// <summary>
+    /// Capability bit for Z-Image LoRA adapters (seventh additive ABI v1
+    /// increment). Added without bumping the ABI.
+    /// </summary>
+    internal const uint FeatureZImageLora = 0x40u;
+
     [LibraryImport(LibraryName, EntryPoint = "qzi_abi_version")]
     internal static partial uint AbiVersion();
 
@@ -183,4 +189,26 @@ internal static unsafe partial class NativeMethods
 
     [LibraryImport(LibraryName, EntryPoint = "qzi_image_release")]
     internal static partial void ImageRelease(IntPtr engine, QziImage* image);
+
+    /// <summary>
+    /// Additive in ABI v1, seventh increment (Z-Image LoRA adapters). Never
+    /// call until <see cref="AbiGuard.ZImageLoraSupported"/> has confirmed the
+    /// exports exist.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_zimage_lora_layout")]
+    internal static partial nuint ZImageLoraLayout();
+
+    /// <summary>
+    /// Additive in ABI v1, seventh increment: Z-Image LoRA on plain
+    /// text-to-image requests. Older libraries do not export this symbol, so
+    /// never call it until <see cref="AbiGuard.ZImageLoraSupported"/> has
+    /// confirmed the export exists (otherwise an EntryPointNotFoundException
+    /// escapes).
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_generate_zimage_lora")]
+    internal static partial int GenerateZImageLora(IntPtr engine,
+                                                   QziZImageLoraRequest* request,
+                                                   QziCallbacks* callbacks,
+                                                   QziImage* image,
+                                                   byte* error, nuint errorCap);
 }

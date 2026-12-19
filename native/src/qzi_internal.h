@@ -29,6 +29,8 @@ qzi_status  qzi_validate_zimage_control(const qzi_zimage_control_request *reques
                                         char *error, size_t error_cap);
 qzi_status  qzi_validate_zimage_inpaint(const qzi_zimage_inpaint_request *request,
                                         char *error, size_t error_cap);
+qzi_status  qzi_validate_zimage_lora(const qzi_zimage_lora_request *request,
+                                     char *error, size_t error_cap);
 
 /* ---- low-VRAM memory profile (shared by both backends) ------------------ */
 

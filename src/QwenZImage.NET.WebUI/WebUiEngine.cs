@@ -65,6 +65,14 @@ public sealed record WebUiEngineHealth
     [JsonPropertyName("supports_low_vram")]
     public bool SupportsLowVram { get; init; }
 
+    /// <summary>
+    /// Whether the loaded native library exports the seventh additive ABI v1
+    /// increment (Z-Image LoRA adapters on plain text-to-image). Mirrors the
+    /// top-level <c>supports_zimage_lora</c> flag in <c>/api/health</c>.
+    /// </summary>
+    [JsonPropertyName("supports_zimage_lora")]
+    public bool SupportsZImageLora { get; init; }
+
     /// <summary>Active memory profile (auto/high/balanced/low/lowest) or null.</summary>
     public string? MemoryProfile { get; init; }
 
@@ -114,6 +122,13 @@ public static class WebUiCapabilities
         "references (image_refs). Rebuild QwenZImageNative from the matching " +
         "source tree; ordinary editing and text-to-image are unaffected.";
 
+    /// <summary>400 message for a Z-Image LoRA job on an older library.</summary>
+    public const string ZImageLoraUnavailable =
+        "The loaded native library does not implement Z-Image LoRA adapters " +
+        "(qzi_generate_zimage_lora is not exported). Rebuild QwenZImageNative " +
+        "from the matching source tree; plain Z-Image generation without a " +
+        "LoRA is unaffected.";
+
     /// <summary>
     /// Two-argument overload kept for callers that predate the third additive
     /// increment; it assumes the advanced capability follows the basic one.
@@ -148,14 +163,9 @@ public static class WebUiCapabilities
                     supportsAdvancedEditing, supportsInpaint, supportsImageEditing);
 
     /// <summary>
-    /// Returns a 400-style error when <paramref name="options"/> needs a
-    /// feature the loaded library does not provide, otherwise <c>null</c>.
-    /// Editing, ControlNet, advanced editing, inpaint and identity references
-    /// are additive in ABI v1: an older library still serves text-to-image but
-    /// lacks the matching export. Rejecting here means the operator sees a 400
-    /// instead of a queued job failing minutes later (or silently degrading to
-    /// text-to-image / the noise backend). The HTTP endpoint always supplies
-    /// the real capability probe results.
+    /// Six-argument overload kept for callers that predate the seventh additive
+    /// increment (Z-Image LoRA); it assumes LoRA is available, leaving the
+    /// managed client's capability check to reject it when it is not.
     /// </summary>
     public static string? ErrorFor(GenerationOptions options,
                                    bool supportsImageEditing,
@@ -163,6 +173,27 @@ public static class WebUiCapabilities
                                    bool supportsAdvancedEditing,
                                    bool supportsInpaint,
                                    bool supportsIdentityReference)
+        => ErrorFor(options, supportsImageEditing, supportsControlNet,
+                    supportsAdvancedEditing, supportsInpaint,
+                    supportsIdentityReference, supportsZImageLora: true);
+
+    /// <summary>
+    /// Returns a 400-style error when <paramref name="options"/> needs a
+    /// feature the loaded library does not provide, otherwise <c>null</c>.
+    /// Editing, ControlNet, advanced editing, inpaint, identity references and
+    /// Z-Image LoRA are additive in ABI v1: an older library still serves
+    /// plain text-to-image but lacks the matching export. Rejecting here means
+    /// the operator sees a 400 instead of a queued job failing minutes later
+    /// (or silently degrading to text-to-image / the noise backend). The HTTP
+    /// endpoint always supplies the real capability probe results.
+    /// </summary>
+    public static string? ErrorFor(GenerationOptions options,
+                                   bool supportsImageEditing,
+                                   bool supportsControlNet,
+                                   bool supportsAdvancedEditing,
+                                   bool supportsInpaint,
+                                   bool supportsIdentityReference,
+                                   bool supportsZImageLora)
         => options switch
         {
             // Inpaint derives from ControlNet, so it must be matched first.
@@ -172,6 +203,8 @@ public static class WebUiCapabilities
             Qwen21EditExOptions when !supportsAdvancedEditing => AdvancedEditingUnavailable,
             Qwen21EditOptions when !supportsImageEditing => EditingUnavailable,
             ZImageControlOptions when !supportsControlNet => ControlNetUnavailable,
+            ZImageOptions z when !string.IsNullOrEmpty(z.Lora) && !supportsZImageLora =>
+                ZImageLoraUnavailable,
             _ => null
         };
 }
@@ -232,6 +265,14 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
     /// when the engine can honour it.
     /// </summary>
     public bool SupportsLowVram => _client.SupportsLowVram;
+
+    /// <summary>
+    /// Whether the loaded native library exports the seventh additive ABI v1
+    /// increment (Z-Image LoRA adapters on plain text-to-image). Exposed so the
+    /// WebUI can hide the LoRA fields / reject the job with a 400 instead of
+    /// queueing a request an older library cannot serve.
+    /// </summary>
+    public bool SupportsZImageLora => _client.SupportsZImageLora;
 
     /// <summary>Reads the resolved low-VRAM budget and live device VRAM.</summary>
     public QziMemoryPlan GetMemoryPlan() => _client.GetMemoryPlan();
@@ -295,6 +336,7 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
             SupportsInpaint = SupportsInpaint,
             SupportsIdentityReference = SupportsIdentityReference,
             SupportsLowVram = SupportsLowVram,
+            SupportsZImageLora = SupportsZImageLora,
             MemoryProfile = memoryProfile,
             PoolReleaseMib = poolReleaseMib,
             ReferenceEncodeCap = referenceEncodeCap

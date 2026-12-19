@@ -41,6 +41,7 @@ public sealed class NativeConfigScopeTests : IDisposable
         Qwen21LoraDirectory = $"/packs/loras-{suffix}",
         ZImageNunchakuDirectory = $"/packs/nunchaku-{suffix}",
         ZImageControlDirectory = $"/packs/zimage-control-{suffix}",
+        ZImageLoraDirectory = $"/packs/zimage-loras-{suffix}",
         ZImageDitDirectory = $"/packs/zimage-dit-{suffix}",
         ZImageVaeDirectory = $"/packs/zimage-vae-{suffix}",
         ZImageTextDirectory = $"/packs/zimage-text-{suffix}",
@@ -98,6 +99,8 @@ public sealed class NativeConfigScopeTests : IDisposable
                 Environment.GetEnvironmentVariable(QziConfig.NunchakuDirectoryVariable));
             Assert.Equal("/packs/zimage-control-scoped",
                 Environment.GetEnvironmentVariable(QziConfig.ZImageControlDirectoryVariable));
+            Assert.Equal("/packs/zimage-loras-scoped",
+                Environment.GetEnvironmentVariable(QziConfig.ZImageLoraDirectoryVariable));
             Assert.Equal("/packs/zimage-dit-scoped",
                 Environment.GetEnvironmentVariable(QziConfig.ZImageDitDirectoryVariable));
             Assert.Equal("/packs/zimage-vae-scoped",

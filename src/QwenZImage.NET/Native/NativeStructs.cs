@@ -112,6 +112,23 @@ internal unsafe struct QziZImageControlRequest
 }
 
 /// <summary>
+/// Additive ABI v1 Z-Image LoRA request (seventh increment): the ordinary
+/// zimage request followed by the bare LoRA file name, its strength and
+/// reserved flags. Plain text-to-image only (ControlNet / inpaint reject it).
+/// Field order and packing must match <c>qzi_zimage_lora_request</c> in
+/// native/include/qzi.h; <see cref="AbiGuard"/> verifies sizeof() against
+/// qzi_zimage_lora_layout().
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QziZImageLoraRequest
+{
+    public QziZImageRequest Base;
+    public byte* Lora;
+    public float LoraScale;
+    public uint Flags;
+}
+
+/// <summary>
 /// Fourth additive ABI v1 request: the ordinary Z-Image ControlNet Union
 /// request followed by the single-channel inpaint mask, its dimensions and
 /// reserved flags. WHITE (255) mask pixels are repainted, BLACK (0) pixels keep

@@ -74,6 +74,10 @@ extern "C" {
  * cards (WanGP's mmgp profileHigh/profileLow behaviour). Additive like every
  * other bit: QZI_ABI_VERSION stays 1 and no existing struct or export moves. */
 #define QZI_FEATURE_LOW_VRAM 0x20u
+/* Z-Image LoRA adapters (seventh additive increment). A bare adapter file name
+ * resolved inside zimage_lora_dir is merged into the resident DiT before
+ * denoising; works for BF16 / Quanto / Nunchaku packed checkpoints. */
+#define QZI_FEATURE_ZIMAGE_LORA 0x40u
 
 /* WanGP accepts at most 10 ordered reference images. */
 #define QZI_MAX_IDENTITY_REFS 10u
@@ -262,6 +266,34 @@ typedef struct qzi_zimage_request {
     uint64_t     seed;
     uint32_t     flags;        /* reserved, must be 0 */
 } qzi_zimage_request;
+
+/* Z-Image LoRA adapter request, additive in ABI v1 exactly like the earlier
+ * extensions: qzi_zimage_request and every existing export keep their exact
+ * layout, and the new request embeds the ordinary t2i request as its first
+ * member. Probe QZI_FEATURE_ZIMAGE_LORA and qzi_zimage_lora_layout() before
+ * calling qzi_generate_zimage_lora().
+ *
+ * `lora` is a bare adapter file name resolved inside `zimage_lora_dir` (same
+ * rules as the Qwen-Image 2.1 LoRA field): at most QZI_LORA_NAME_MAX bytes,
+ * no '/', '\\', ':' or '..'. `lora_scale` is the adapter
+ * strength; 0.0f is the "engine default 1.0" sentinel, any other value must
+ * be finite and lie in [0.05, 4]. A nonzero scale without `lora` is rejected.
+ * The adapter keys follow the WanGP / ComfyUI Z-Image naming:
+ *   transformer.{layers|noise_refiner|context_refiner}.N.
+ *     {attention.to_q|to_k|to_v|to_out.0, feed_forward.w1|w2|w3,
+ *      adaLN_modulation.0}.{lora_A|lora_B}.weight
+ * plus the non-block `t_embedder.mlp.0|2`, `x_embedder` (`all_x_embedder.2-1`),
+ * `cap_embedder.1`, `final_layer.linear` and `final_layer.adaLN_modulation.1`
+ * projections, an optional `transformer.` / `diffusion_model.` prefix, and the
+ * `.lora.down/up.weight` / `.lora_down/up.weight` aliases. A `{module}.alpha`
+ * scalar scales that module by alpha / rank (ComfyUI semantics); DoRA
+ * `dora_scale` adapters are rejected. */
+typedef struct qzi_zimage_lora_request {
+    qzi_zimage_request base;    /* the ordinary t2i request */
+    const char        *lora;    /* NULL or a bare adapter file name */
+    float              lora_scale; /* 0 sentinel, else 0.05..4 */
+    uint32_t           flags;   /* reserved, must be 0 */
+} qzi_zimage_lora_request;
 
 /* Z-Image Turbo Fun ControlNet Union (WanGP z_image_control2_1). Additive in
  * ABI v1, exactly like qzi_qwen21_edit_request: no existing struct or export
@@ -484,6 +516,8 @@ QZI_API size_t      qzi_zimage_inpaint_layout(void);
 QZI_API size_t      qzi_qwen21_identity_ref_layout(void);
 /* sizeof(qzi_memory_plan); sixth additive increment (low-VRAM). */
 QZI_API size_t      qzi_memory_plan_layout(void);
+/* sizeof(qzi_zimage_lora_request); seventh additive increment (Z-Image LoRA). */
+QZI_API size_t      qzi_zimage_lora_layout(void);
 
 /* Reports sizeof() for the six POD structs above. Used by the managed wrapper
  * to fail fast on a struct-packing mismatch instead of corrupting memory. */
@@ -515,6 +549,15 @@ QZI_API qzi_status  qzi_generate_zimage(qzi_engine *engine,
                                         const qzi_callbacks *callbacks,
                                         qzi_image *out_image,
                                         char *error, size_t error_cap);
+/* Z-Image Turbo LoRA adapter generation. Same single-flight, progress,
+ * cancellation and buffer-ownership rules as qzi_generate_zimage(). Returns
+ * QZI_ERR_UNSUPPORTED when the registered backend has no Z-Image LoRA slot.
+ * The adapter keeps the checkpoint selection in `request->base.checkpoint`. */
+QZI_API qzi_status  qzi_generate_zimage_lora(qzi_engine *engine,
+                                             const qzi_zimage_lora_request *request,
+                                             const qzi_callbacks *callbacks,
+                                             qzi_image *out_image,
+                                             char *error, size_t error_cap);
 
 /* Qwen-Image 2.1 image editing. Same single-flight, progress, cancellation
  * and buffer-ownership rules as qzi_generate_qwen21(). Returns

@@ -56,6 +56,25 @@ qzen_zimage_pipeline *qzen_zpipe_load(const char *dit_dir,
                                   char *error, size_t error_size);
 void qzen_zpipe_free(qzen_zimage_pipeline *pipe);
 
+/* Merge a Z-Image LoRA adapter from `lora_path` (an absolute/relative
+ * safetensors path already resolved by the caller) into the loaded DiT.
+ * Recognised keys follow the WanGP / ComfyUI / Diffusers Z-Image naming:
+ *   transformer.{layers|noise_refiner|context_refiner}.N.
+ *     {attention.to_q|to_k|to_v|to_out.0, feed_forward.w1|w2|w3,
+ *      adaLN_modulation.0}.{lora_A|lora_B}.weight
+ * plus the non-block t_embedder.mlp.0/2, x_embedder, cap_embedder.1,
+ * final_layer.linear and final_layer.adaLN_modulation.1 projections; optional
+ * `transformer.` / `diffusion_model.` prefixes and `.lora.down/up.weight` /
+ * `.lora_down/up.weight` aliases are accepted. A `{module}.alpha` scalar
+ * scales that module by alpha / rank (ComfyUI semantics), otherwise the
+ * effective strength is `scale`; DoRA (`dora_scale`) adapters are rejected.
+ * BF16 / Quanto layers merge into the host weight; Nunchaku packs keep an
+ * additive low-rank branch. When the pipeline has a GPU context the touched
+ * blocks are re-uploaded. On failure the pipeline must be freed (its weights
+ * may be half-merged). `scale` is the effective strength (>= 0.05, or 1.0). */
+int qzen_zpipe_apply_lora(qzen_zimage_pipeline *pipe, const char *lora_path,
+                          float scale, char *error, size_t error_size);
+
 /* Load the Qwen3-4B text encoder + tokenizer from "qwen_dir" (the directory
  * holding qwen3_quanto_bf16_int8.safetensors and tokenizer.json).  ~7.8 GiB.
  * qzen_zpipe_release_text frees it again (the cap features survive). */

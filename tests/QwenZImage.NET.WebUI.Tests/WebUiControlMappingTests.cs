@@ -177,6 +177,18 @@ public class WebUiControlMappingTests
     }
 
     [Fact]
+    public void Control_Rejects_ZImage_Lora_Instead_Of_Dropping_It()
+    {
+        ArgumentException ex = Assert.Throws<ArgumentException>(() =>
+            RequestMapper.ToOptions(ControlRequest(tweak: r =>
+            {
+                r.Lora = "nf2-dedistill-lora.safetensors";
+                r.LoraScale = 1.0f;
+            })));
+        Assert.Contains("plain text-to-image", ex.Message);
+    }
+
+    [Fact]
     public void Health_Flags_Serialize_As_Snake_Case()
     {
         // /api/health exposes supports_controlnet using this same WebUiJson

@@ -70,6 +70,15 @@ typedef struct {
     qzen_gpu_tensor *gpu_smooth;
     qzen_gpu_tensor *gpu_up;
     qzen_gpu_tensor *gpu_down;
+    /* Optional low-rank adapter (LoRA). Non-packed (BF16 / Quanto) layers
+     * merge it into `weight` and leave these empty; packed (Nunchaku) layers
+     * keep it as an additive branch so the 4-bit weight stays untouched.
+     * lora_up already has the request strength applied. */
+    uint16_t *lora_down;       /* [lora_rank, in] BF16 */
+    uint16_t *lora_up;         /* [out, lora_rank] BF16 */
+    uint32_t lora_rank;
+    qzen_gpu_tensor *gpu_lora_down;
+    qzen_gpu_tensor *gpu_lora_up;
 } qzen_zimage_linear;
 
 /* A BF16 RMSNorm weight [width]. */
@@ -79,6 +88,16 @@ typedef struct {
     uint16_t *weight;
     qzen_gpu_tensor *gpu_weight;
 } qzen_zimage_rms;
+
+/* Apply a LoRA adapter to one Linear. `down` is [rank, in] BF16 and `up` is
+ * [out, rank] BF16 (row-major, as stored in the safetensors file). Non-packed
+ * layers merge `weight += strength * (up @ down)` in place and invalidate the
+ * widened F32 copy; packed layers keep the adapter as an additive low-rank
+ * branch. Applied once per loaded model (a second call would stack). */
+int qzen_zimage_linear_apply_lora(qzen_zimage_linear *linear,
+                                  const uint16_t *down, const uint16_t *up,
+                                  uint32_t rank, float strength,
+                                  char *error, size_t error_size);
 
 int qzen_zimage_linear_load(const qzen_weight_store *store, const char *name,
                           uint32_t out, uint32_t in, int has_bias,

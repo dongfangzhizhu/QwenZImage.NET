@@ -90,21 +90,26 @@ public static class RequestValidator
                     "Base tier Guidance must be finite and in 1..20.", nameof(options));
         }
 
-        if (options.LoraScale is not null && string.IsNullOrEmpty(options.Lora))
+        ValidateLoraFields(options.Lora, options.LoraScale,
+                           options.EffectiveLoraScale, nameof(options));
+    }
+
+    /// <summary>Shared LoRA adapter name / strength rules for both models.</summary>
+    private static void ValidateLoraFields(string? lora, float? loraScale,
+                                           float effectiveScale, string paramName)
+    {
+        if (loraScale is not null && string.IsNullOrEmpty(lora))
             throw new ArgumentException(
                 "LoraScale requires Lora; otherwise the engine would silently drop it.",
-                nameof(options));
-        if (!string.IsNullOrEmpty(options.Lora))
-        {
-            if (!IsBareLoraName(options.Lora!))
-                throw new ArgumentException(
-                    $"Lora must be a bare file name of at most {MaxLoraNameBytes} UTF-8 bytes " +
-                    "(no path separators, ':', '..' or control characters).", nameof(options));
-            float scale = options.EffectiveLoraScale;
-            if (!float.IsFinite(scale) || scale < 0.05f || scale > 4.0f)
-                throw new ArgumentException(
-                    "LoraScale must be finite and in 0.05..4.", nameof(options));
-        }
+                paramName);
+        if (string.IsNullOrEmpty(lora)) return;
+        if (!IsBareLoraName(lora!))
+            throw new ArgumentException(
+                $"Lora must be a bare file name of at most {MaxLoraNameBytes} UTF-8 bytes " +
+                "(no path separators, ':', '..' or control characters).", paramName);
+        if (!float.IsFinite(effectiveScale) || effectiveScale < 0.05f || effectiveScale > 4.0f)
+            throw new ArgumentException(
+                "LoraScale must be finite and in 0.05..4.", paramName);
     }
 
     /// <summary>Validates a Qwen-Image 2.1 image-edit request.</summary>
@@ -288,16 +293,26 @@ public static class RequestValidator
         ValidateCanvas(options.Width, options.Height, 16);
 
         string? checkpoint = options.Checkpoint;
-        if (string.IsNullOrEmpty(checkpoint)) return;
-        if (checkpoint.Contains("fp4", StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrEmpty(checkpoint))
+        {
+            if (checkpoint.Contains("fp4", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException(
+                    "svdq-fp4 packs are not supported (the engine only decodes int4).",
+                    nameof(options));
+            if (checkpoint != "bf16" && checkpoint != "nunchaku" &&
+                !checkpoint.StartsWith("nunchaku-", StringComparison.Ordinal))
+                throw new ArgumentException(
+                    $"Unknown Z-Image checkpoint '{checkpoint}'. Use bf16, nunchaku, " +
+                    "or an id listed by the engine's pack scan.", nameof(options));
+        }
+
+        if (!string.IsNullOrEmpty(options.Lora) &&
+            options.GetType() != typeof(ZImageOptions))
             throw new ArgumentException(
-                "svdq-fp4 packs are not supported (the engine only decodes int4).",
-                nameof(options));
-        if (checkpoint != "bf16" && checkpoint != "nunchaku" &&
-            !checkpoint.StartsWith("nunchaku-", StringComparison.Ordinal))
-            throw new ArgumentException(
-                $"Unknown Z-Image checkpoint '{checkpoint}'. Use bf16, nunchaku, " +
-                "or an id listed by the engine's pack scan.", nameof(options));
+                "Z-Image LoRA is only supported on plain text-to-image requests " +
+                "(not ControlNet or inpainting).", nameof(options));
+        ValidateLoraFields(options.Lora, options.LoraScale,
+                           options.EffectiveLoraScale, nameof(options));
     }
 
     /// <summary>

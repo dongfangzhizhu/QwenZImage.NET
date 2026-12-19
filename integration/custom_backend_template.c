@@ -260,10 +260,15 @@ static const qzi_backend custom_backend_vtable = {
      * answer QZI_ERR_UNSUPPORTED. */
     NULL,
     /* Optional, additive in ABI v1: low-VRAM / memory profile. NULL makes
-     * qzi_engine_set_memory_profile() answer QZI_ERR_UNSUPPORTED. All six
+     * qzi_engine_set_memory_profile() answer QZI_ERR_UNSUPPORTED. All seven
      * optional slots stay at the END of the vtable, in this order, so an
      * integrator that recompiles against qzi_backend.h keeps every existing
      * slot at the same offset. */
+    NULL,
+    /* Optional, additive in ABI v1: Z-Image LoRA adapter on plain t2i (the
+     * seventh increment). NULL makes qzi_generate_zimage_lora() answer
+     * QZI_ERR_UNSUPPORTED while plain t2i / ControlNet / inpaint keep
+     * working. */
     NULL
 };
 

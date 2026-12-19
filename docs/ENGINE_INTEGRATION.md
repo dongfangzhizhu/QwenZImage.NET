@@ -63,6 +63,7 @@ D10 之后已不再用「WebUI 连外部 HTTP 服务」这种方式绕过：真�
   "zimage_text_dir": "/models/zimage/text_encoder.safetensors",
   "zimage_tokenizer_path": "/models/zimage/tokenizer.json",
   "zimage_control_dir": "/models/zimage/control_union_2.1.safetensors",
+  "zimage_lora_dir": "/models/zimage/loras",
   "text_cache_dir": "/models/cache"
 }
 ```
@@ -76,6 +77,7 @@ D10 之后已不再用「WebUI 连外部 HTTP 服务」这种方式绕过：真�
 | `zimage_dit_dir` / `zimage_vae_dir` / `zimage_text_dir` | **逐组件覆盖**：DiT / VAE / text encoder 各自的文件或目录，可独立指向不同版本（bf16 / FP8 / GGUF / nunchaku）。留空 = 从 `zimage_dir` 按 `<pack>/<component>` 派生（原行为）。env：`QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` |
 | `zimage_tokenizer_path` | text 权重为单文件（FP8 / GGUF，无同目录 tokenizer.json）时显式指定分词器。留空 = `<zimage_text_dir>/tokenizer.json`，再回退 `<zimage_dir>/tokenizer.json`。env：`QZI_ZIMAGE_TOKENIZER_PATH` |
 | `zimage_control_dir` | Z-Image Turbo Fun **ControlNet Union 2.1** 权重（`.safetensors` 文件或目录）。只有 `zimage-control` 请求会懒加载它；未配置时返回 `QZI_ERR_NOT_CONFIGURED` |
+| `zimage_lora_dir` | Z-Image LoRA adapter 目录（`lora` 必须是裸文件名，在此目录下解析）；仅纯 t2i 请求使用，未配置且带 LoRA 时返回 `QZI_ERR_NOT_CONFIGURED`。env：`QZI_ZIMAGE_LORA_DIR` |
 | `text_cache_dir` | 文本编码缓存 |
 | `device_id` / `thread_count` | `-1` / `0` = 自动 |
 | `memory_profile` | 低显存预算 `auto`（默认）/ `high` / `balanced` / `low` / `lowest`，经 `QZI_MEMORY_PROFILE` 传给引擎；见「低显存」节 |
@@ -89,16 +91,16 @@ D10 之后已不再用「WebUI 连外部 HTTP 服务」这种方式绕过：真�
 
 查找顺序：显式 `QZI_CONFIG` / `--config <path>` → 程序目录 → 当前工作目录 → 从这两个目录向上最多 8 级（覆盖 `dotnet run` 从项目目录启动的情况）→ `~/.config/QwenZImage/config.json`。`QZI_*` 环境变量覆盖文件；代码里显式传入的 `QziClientOptions` 优先于二者。**权重文件本身不含在仓库 / NuGet 包里**。
 
-`qzen_config_apply_environment()` 的变量表与托管侧 `QziConfig.ApplyEnvironmentOverrides()` 一一对应：`QZI_QWEN21_DIR`、`QZI_ZIMAGE_DIR`、`QZI_QWEN21_LORA_DIR`、`QZI_ZIMAGE_NUNCHAKU_DIR`、`QZI_ZIMAGE_CONTROL_DIR`、`QZI_MODEL_CACHE`。`QziClient` 构造函数把这些变量连同 `QZI_CONFIG` 一起**作用域发布**（`NativeConfigScope.Variables` 与 `qzen_config.c:env_overrides[]` 必须保持同一张表），因此下面四种写法对引擎**等价生效**：
+`qzen_config_apply_environment()` 的变量表与托管侧 `QziConfig.ApplyEnvironmentOverrides()` 一一对应：`QZI_QWEN21_DIR`、`QZI_ZIMAGE_DIR`、`QZI_QWEN21_LORA_DIR`、`QZI_ZIMAGE_NUNCHAKU_DIR`、`QZI_ZIMAGE_CONTROL_DIR`、`QZI_ZIMAGE_DIT_DIR`、`QZI_ZIMAGE_VAE_DIR`、`QZI_ZIMAGE_TEXT_DIR`、`QZI_ZIMAGE_TOKENIZER_PATH`、`QZI_ZIMAGE_LORA_DIR`、`QZI_MODEL_CACHE`（共 11 项，`qzen_config.c:env_overrides[]` 同表）。`QziClient` 构造函数把这些变量连同 `QZI_CONFIG` 一起**作用域发布**（`NativeConfigScope.Variables` 与 `qzen_config.c:env_overrides[]` 必须保持同一张表），因此下面四种写法对引擎**等价生效**：
 
-1. `QwenZImage.config.json` 里的 `qwen21_lora_dir` / `zimage_nunchaku_dir` / `zimage_control_dir`；
+1. `QwenZImage.config.json` 里的 `qwen21_lora_dir` / `zimage_nunchaku_dir` / `zimage_control_dir` / `zimage_lora_dir`；
 2. `QziConfig.With("qwen21_lora_dir", ...)` 或 `ToClientOptions()` 带出的代码级值；
-3. 直接构造 `QziClientOptions` 并赋值两个目录；
-4. 进程里直接设置 `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR`（没有配置文件也可以）。
+3. 直接构造 `QziClientOptions` 并赋值 `Qwen21LoraDirectory` / `ZImageNunchakuDirectory` / `ZImageControlDirectory` / `ZImageLoraDirectory`；
+4. 进程里直接设置 `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` / `QZI_ZIMAGE_LORA_DIR`（没有配置文件也可以）。
 
 优先级为 **显式代码值 / `QZI_*` 环境变量 > 配置文件**；native 侧不会把已覆盖的值再改回去。
 
-> `QZI_PREPROCESS_DIR` **不在**上面这张作用域变量表里。它是 WebUI 专用的 host 层配置（控制图预处理器 ONNX 资产目录），由 `QziConfig` 解析成 `PreprocessDirectory` 后直接交给 `PreprocessAssets.Discover()`，不经过 `NativeConfigScope`、不发布给 native、也不进入 `qzen_config.c:env_overrides[]`。这样 `QZI_*` 作用域契约仍是 6 个目录变量，同时 WebUI 可以引入 `Microsoft.ML.OnnxRuntime` 等三方依赖而不污染核心包。
+> `QZI_PREPROCESS_DIR` **不在**上面这张作用域变量表里。它是 WebUI 专用的 host 层配置（控制图预处理器 ONNX 资产目录），由 `QziConfig` 解析成 `PreprocessDirectory` 后直接交给 `PreprocessAssets.Discover()`，不经过 `NativeConfigScope`、不发布给 native、也不进入 `qzen_config.c:env_overrides[]`。这样 `QZI_*` 作用域契约（`NativeConfigScope.Variables`）保持为 13 项（11 项路径变量 + `QZI_CONFIG` + `QZI_MEMORY_PROFILE`，其中 11 项与 `qzen_config.c:env_overrides[]` 同表），同时 WebUI 可以引入 `Microsoft.ML.OnnxRuntime` 等三方依赖而不污染核心包。
 
 ### 作用域发布与多实例隔离
 
@@ -115,11 +117,11 @@ D10 之后已不再用「WebUI 连外部 HTTP 服务」这种方式绕过：真�
 
 ## `qzi_engine_backend.c` 做了什么
 
-它实现 `native/include/qzi_backend.h` 的 13 个回调（7 个原有 + 末尾六个可选的 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref`；六者必须留在 vtable 末尾且顺序固定，旧 backend 的初始化器偏移才不会被挤动），把上游 resident service 的 `serve_execute_qwen21()` / `serve_execute_zimage()` 编排逻辑移植成**进程内调用**（去掉 HTTP 状态）：
+它实现 `native/include/qzi_backend.h` 的 14 个回调（7 个原有 + 末尾七个可选的 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref` / `set_memory_profile` / `generate_zimage_lora`；七者必须留在 vtable 末尾且顺序固定，旧 backend 的初始化器偏移才不会被挤动），把上游 resident service 的 `serve_execute_qwen21()` / `serve_execute_zimage()` 编排逻辑移植成**进程内调用**（去掉 HTTP 状态）：
 
 - `qzen_init()`：`qzen_config_load()` 读配置、`qzen_config_apply_environment()` 应用 `QZI_*` 覆盖（含 `qwen21_lora_dir` / `zimage_nunchaku_dir`、`~` 展开），再合并 ABI 传入的目录；`device_id >= 0` 时设置 `CUDA_VISIBLE_DEVICES`；`enable_gpu_switches()` 打开 `QWEN21_GPU` / `QWEN21_VAE_GPU` / `QWEN21_TEXT_GPU` / `ZIMAGE_GPU` / `ZIMAGE_VAE_GPU`（已由用户设置则不覆盖）。**不在这里 mmap 多 GB 权重**，DiT 首次 generate 时懒加载并常驻。
 - Qwen-Image 2.1：`qzen_qwen21_open` → `qzen_qwen21_vae_open` → `qzen_tokenizer_load` → `qzen_qwen21_text_encode` / `qzen_qwen21_text_forward` → `qzen_qwen21_sigmas_turbo` 或 `qzen_qwen21_sigmas_base` → `qzen_qwen21_pipeline_run_ex` → `qzi_png_encode_rgb8`。编辑请求走同一个 `qzen_generate_qwen21()` 编排，只多一段参考图 VAE 编码与 mask 预处理（见下节）。
-- Z-Image：`qzen_zpipe_load` → `qzen_zpipe_attach_text` → `qzen_zpipe_encode_text` → `qzen_zpipe_init_latents` → `qzen_zpipe_denoise` → `qzen_zvae_load` / `qzen_zvae_decode` → `qzi_png_encode_rgb8`。ControlNet 请求复用同一个 `qzen_generate_zimage_impl()`（`control == NULL` 即普通 t2i），只把去噪调用换成 `qzen_zpipe_denoise_control()` 并多一段控制图编码（见下节）。
+- Z-Image：`qzen_zpipe_load` → `qzen_zpipe_attach_text` → `qzen_zpipe_encode_text` → `qzen_zpipe_init_latents` → `qzen_zpipe_denoise` → `qzen_zvae_load` / `qzen_zvae_decode` → `qzi_png_encode_rgb8`。ControlNet 请求复用同一个 `qzen_generate_zimage_impl()`（`control == NULL` 即普通 t2i），只把去噪调用换成 `qzen_zpipe_denoise_control()` 并多一段控制图编码（见下节）。纯 t2i 请求可带 LoRA adapter：DiT 权重就绪后调用 `qzen_zpipe_apply_lora()` 把 adapter 合并进 BF16 层或挂成 Nunchaku int4 的低秩分支（见「Z-Image LoRA（第七增量）」小节）。
 - 噪点采样用与上游一致的 splitmix64 + Box-Muller，保证同一 seed 复现同样的图像。
 - PNG 直接编码进 `qzi_image.data` 内存缓冲（`qzi_png_encode_rgb8`），**不落临时文件**；`release_image` 用 `free()` 释放。
 - progress bridge 把引擎回调转成 `qzi_callbacks` 的 `"model load"` / `"text"` / `"image encode"`（图像编辑 / ControlNet 时）/ `"dit"` / `"vae"` / `"encode"`；Z-Image 的 `qzen_zpipe_denoise()` 回调没有 `opaque`，因此用单飞前提下的静态 `g_zimage_bridge`（ABI 层已串行化，不会并发）。ControlNet 权重懒加载会额外上报一次 `"model load"`。
@@ -139,6 +141,17 @@ Qwen-Image 2.1 的 LoRA 在 **turbo / base 两个 tier 都可用**，不是 base
 
 `lora_resident` 容量是 `QZI_LORA_NAME_MAX + 1`，与 ABI 的 255 字节上限一致，不再出现长名字被 128 字节缓冲截断的问题。参考后端 `qzi_stub.c` 用同样的 tier / adapter / scale 变化条件上报 `"model load"`，并把这些字段连同 steps / guidance / negative_prompt 纳入确定性 PNG 哈希，使无 GPU 的 C smoke 也能验证参数贯通。
 
+### Z-Image LoRA（第七增量）
+
+纯 t2i 的 Z-Image 请求可以通过 `qzi_zimage_lora_request`（内嵌普通 `qzi_zimage_request` + `lora` + `lora_scale`）携带 LoRA adapter；入口 `qzi_generate_zimage_lora()`，`.NET` 侧直接用 `GenerateZImageAsync()`（按 `Lora` 是否为空分派）。ControlNet 与 inpaint 入口不接受 LoRA：结构体里没有该字段，托管侧 `RequestValidator` 与 `qzi.c` 都会在带 `Lora` 时于参数校验阶段拒绝。
+
+- **校验与路径**：与 Qwen21 同一套规则（裸文件名 ≤255 UTF-8 字节，禁止 `/`、`\`、`:`、`..` 与控制字符；`lora_scale == 0` 为默认 1.0 sentinel，否则 `[0.05, 4]`；没有 `lora` 禁止非零 scale）。真实后端在打开权重**前**再次检查裸文件名、`zimage_lora_dir` 已配置（否则 `QZI_ERR_NOT_CONFIGURED`）与目标文件存在（否则 `QZI_ERR_INVALID_ARGUMENT`）。
+- **状态机**：`qzen_state` 记 `z_lora_resident[QZI_LORA_NAME_MAX + 1]` 与 `z_lora_scale_resident`；adapter 名称、scale 或 checkpoint 变化会 `release_zimage()` 重新加载 DiT，合并阶段额外上报一次 `"model load"`。`qzen_zpipe_apply_lora()` 失败（缺配对 tensor、形状不符、DoRA 等）同样 `release_zimage()` 后返回 `QZI_ERR_ENGINE`，不留半合并权重。
+- **键名**：`<prefix>{layers|noise_refiner|context_refiner}.N.<module>.<lora_A|lora_B>.weight`；前缀可省略，或为 `transformer.` / `diffusion_model.transformer.` / `diffusion_model.`；`<module>` 为 `attention.to_q` / `to_k` / `to_v` / `to_out.0`、`feed_forward.w1` / `w2` / `w3`、`adaLN_modulation.0`。`lora_A` / `lora_B` 也接受 `.lora.down.weight` / `.lora.up.weight` / `.lora_down.weight` / `.lora_up.weight` 别名。非 block 投影同样支持：`t_embedder.mlp.0` / `t_embedder.mlp.2`、`x_embedder`（别名 `all_x_embedder.2-1`）、`cap_embedder.1`、`final_layer.linear`（别名 `all_final_layer.2-1.linear`）、`final_layer.adaLN_modulation.1`（别名 `all_final_layer.2-1.adaLN_modulation.1`）；命中非 block 模块后重新上传对应线性层（GPU 路径）。
+- **alpha / rank 缩放**：存在 `<prefix><module>.alpha` 标量时有效强度为 `scale * alpha / rank`（对齐 ComfyUI `comfy/weight_adapter/lora.py`），否则为 `scale`。存在 `<prefix><module>.dora_scale` 时识别为 DoRA 并明确拒绝（未实现 DoRA）。
+- **BF16 / Quanto 层**：`W' = W + strength * up @ down` 原地合并进 BF16 权重（F32 累加后舍入回 BF16），并清空 `weight_f32` 缓存。**Nunchaku SVDQ int4**（`has_packed`）层保持 4-bit pack 不变，adapter 作为可加 BF16 低秩分支参与前向：`lora_down` 形状 `[rank, in]`，存储的 `lora_up` 已乘 strength；`to_q` / `to_k` 的 up 行按与权重相同的 RoPE 行置换上传。
+- **参考后端**：`qzi_stub.c` 把 LoRA 名称 / scale 混入确定性 PNG 哈希，并按同一变化条件上报 `"model load"`，无 GPU 也能测完整参数贯通。
+
 ## 图像编辑：参考图 VAE 编码与 mask 恢复
 
 `qzen_generate_qwen21_edit()` 与 t2i 共用 `qzen_generate_qwen21()` 这一条编排，**没有第二套 pipeline**。图像编辑唯一额外需要的是把参考图编码成 latents，并把它作为去噪起点：
@@ -151,7 +164,7 @@ Qwen-Image 2.1 的 LoRA 在 **turbo / base 两个 tier 都可用**，不是 base
 
 turbo 8 步、`strength = 0.75` 时 `first_step = 2`，因此 `"dit"` 只上报 6 步；参考后端 `qzi_stub.c` 用同一个公式缩短步数并把参考图 / mask / 两个 strength 纳入确定性哈希，无 GPU 的 `ctest` 与托管测试也能验证这条语义。参数校验、sentinel 归一化、单飞与取消仍全部由 `qzi.c` 负责，backend 不重复实现。
 
-vtable 末尾的六个可选槽 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref` / `set_memory_profile` 必须**保持在最后且顺序固定**：自定义 backend 留 `NULL` 时，对应的 `qzi_generate_*()` 返回 `QZI_ERR_UNSUPPORTED`，而 t2i 完全不受影响；`integration/custom_backend_template.c` 就显式把六个槽都留空作为示例。能力探测（`qzi_abi_features()` 返回 `0x3F` / `qzi_qwen21_edit_layout()` / `qzi_zimage_control_layout()` / `qzi_qwen21_edit_ex_layout()` / `qzi_zimage_inpaint_layout()` / `qzi_qwen21_identity_ref_layout()`）见 [NATIVE_ABI.md](NATIVE_ABI.md)。高级编辑与遮罩重绘的实现见下两节；身份参考见「身份参考」一节，低显存 profile 见「低显存」一节。
+vtable 末尾的七个可选槽 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref` / `set_memory_profile` / `generate_zimage_lora` 必须**保持在最后且顺序固定**：自定义 backend 留 `NULL` 时，对应的 `qzi_generate_*()` 返回 `QZI_ERR_UNSUPPORTED`，而 t2i 完全不受影响；`integration/custom_backend_template.c` 就显式把七个槽都留空作为示例。能力探测（`qzi_abi_features()` 返回 `0x7F` / `qzi_qwen21_edit_layout()` / `qzi_zimage_control_layout()` / `qzi_qwen21_edit_ex_layout()` / `qzi_zimage_inpaint_layout()` / `qzi_qwen21_identity_ref_layout()` / `qzi_memory_plan_layout()` / `qzi_zimage_lora_layout()`）见 [NATIVE_ABI.md](NATIVE_ABI.md)。高级编辑与遮罩重绘的实现见下两节；身份参考见「身份参考」一节，低显存 profile 见「低显存」一节，Z-Image LoRA 见上节。
 
 ## 高级图像编辑：Red Canvas / LanPaint / RGBA
 
@@ -161,7 +174,7 @@ vtable 末尾的六个可选槽 `generate_qwen21_edit` / `generate_zimage_contro
 2. **LanPaint**：`qzen_qwen21_pipeline.c` 里的 C 移植对应 WanGP `shared/lanpaint.py` 的 Algorithms 1–4（BiG-score 双向引导 + Langevin 迭代）。`model_mode` 的 2/3/4/5 映射成 `lanpaint_steps = 2/5/10/15`，每个 sampler 步之前用 `q21_lp_target()` 求一次引导目标、`q21_lp_oscillate()` / `q21_lp_refine()` 做带 momentum 的二阶 Strang 分裂迭代；随机流由 `lanpaint_seed`（请求 seed 派生）独立产生，保证同 seed 可复现。它要求 `init_latent` 与 `latent_mask` 都存在，因此 ABI 层强制 LanPaint 带 mask、禁外扩、并把两个 strength 归一化成 `1.0`。`tokens_major` 复用为 momentum scratch，避免每个去噪步重复分配多 MB 缓冲。
 3. **RGBA 输出**：`qzen_qwen21_vae_decode_ex()` 在 CPU 与 CUDA 两条解码路径上都把 `conv_out` 的第 4 通道写进可选的 `alpha` 平面（本来的 `144→4` 输出此前只取前 3 通道），量化统一走 `q21_quantize()` 的 `clamp + (x+1)*127.5`，不需要额外前向。原 `qzen_qwen21_vae_decode()` 保留为 `alpha = NULL` 的薄封装，所有旧调用方 ABI 不变。`qzi_png_encode_rgba8()` 把 RGB + alpha 交错成 4 通道并写 PNG colour type 6；参考后端用同一个编码器产出确定性的 RGBA 字节，便于无 GPU 的 `ctest` / xUnit 验证 colour type 与尺寸。
 
-能力位 `QZI_FEATURE_QWEN21_EDIT_ADV = 0x4` 是第三个增量（后续增量让 `qzi_abi_features()` 现返回 `0x3F`）；`qzi_backend` 在该槽之后又追加了 `generate_zimage_inpaint` 与 `generate_qwen21_identity_ref`（现共 13 个回调），`integration/custom_backend_template.c` 把六个可选槽都显式留成 `NULL` 作为示例。留空时 `qzi_generate_qwen21_edit_ex()` 返回 `QZI_ERR_UNSUPPORTED`，t2i、普通编辑与 ControlNet 均不受影响。参数与校验见 [PARAMETERS.md](PARAMETERS.md)，C 契约见 [NATIVE_ABI.md](NATIVE_ABI.md)。
+能力位 `QZI_FEATURE_QWEN21_EDIT_ADV = 0x4` 是第三个增量（后续增量让 `qzi_abi_features()` 现返回 `0x7F`）；`qzi_backend` 在该槽之后又追加了 `generate_zimage_inpaint`、`generate_qwen21_identity_ref`、`set_memory_profile` 与 `generate_zimage_lora`（现共 14 个回调），`integration/custom_backend_template.c` 把七个可选槽都显式留成 `NULL` 作为示例。留空时 `qzi_generate_qwen21_edit_ex()` 返回 `QZI_ERR_UNSUPPORTED`，t2i、普通编辑与 ControlNet 均不受影响。参数与校验见 [PARAMETERS.md](PARAMETERS.md)，C 契约见 [NATIVE_ABI.md](NATIVE_ABI.md)。
 
 ## Z-Image ControlNet：权重加载与 hint 注入
 
@@ -231,7 +244,7 @@ progress bridge 把两次 VAE 编码都折算进同一个 `"image encode"` 阶�
 WanGP 能把 7B 模型跑在低显存卡上，靠的是 mmgp 的 profile 把权重留在 RAM、按块换入换出。本引擎现在实现了真正的 **DiT 块换入换出（block swapping）**，配合两个可调杠杆，一起打包成命名 profile：
 
 1. **DiT 逐块流式（LOW / LOWEST 启用）。** 模型包中 DiT 权重 6.8 GiB 是最大单项（text encoder 8.4 GiB 只以 F32 常驻**主机 RAM**，GPU 侧始终只有 1 层 INT8 权重；VAE 权重 1.3 GiB）。`qzen_qwen21_open(..., stream_blocks=1, ...)` 在 GPU 只保留 **1 个 transformer 层**的 INT8 权重槽；`q21_forward_device()` 的 32 层循环里，每层执行前用 `q21_gpu_load_block()` 从**常开的 checkpoint**（`model->header.path`）把该层权重经 pinned staging 读进这一个槽，再运行。加载函数复用已分配张量（不逐层 new/free），因此 DiT 驻留权重从 32 层降到 1 层（约 6.8 GiB → 0.2 GiB）。这是纯 IO 换显存，计算路径与常驻模式完全相同。
-   - **LoRA 互斥**：LoRA delta 合并进每层的设备权重张量，逐层重载会丢弃它。因此请求带 LoRA 时 backend 强制回退常驻模式（`stream_blocks=0`）；HIGH / BALANCED 永不启用流式。
+   - **LoRA 互斥**：LoRA delta 合并进每层的设备权重张量，逐层重载会丢弃它。因此请求带 LoRA 时 backend 强制回退常驻模式（`stream_blocks=0`）；HIGH / BALANCED 永不启用流式。Z-Image 管线本来就不做逐块换出（DiT 权重常驻），低显存 profile 对 Z-Image 只通过分配器释放阈值起作用。
    - **数值无损**：`QZI_MEMORY_PROFILE=high` 与 `=lowest` 跑同一 fox 用例（seed 42 / turbo / 512²）输出 PNG 的 SHA-256 完全相同（`622f020b…cbffe`），逐字节一致。LOWEST 还略快（91.8s vs 117.0s，更紧的池阈值抵消了逐层 IO）。
 2. **异步分配器释放阈值。** `qzen_gpu_create()`（原硬编码 24 GiB）现读取 `QZEN_GPU_POOL_RELEASE_MIB`（MiB）；小阈值让空闲块真正还给驱动，因此小卡在切换 tier / VAE 阶段时不会因为池一直占着显存而 OOM。`QZEN_GPU_SYNC_ALLOC=1` 仍可完全关闭池化。手工设置该环境变量优先于 profile。
 3. **参考图 VAE 编码上限。** 编辑与身份参考路径的默认编码边长（原固定 768）改为 profile 值（low=512 / lowest=384），避免 768 通道 F32 平面在小卡上 OOM。请求显式给 `reference_encode_max_side` 时仍以显式值为准。
@@ -274,7 +287,7 @@ Windows 需要 MSVC + CUDA Toolkit 13+（nvcc / cudart / cuBLAS / cuBLASLt），
 
 `build-native-cuda.bat` 会：如果当前 shell 已经有完整的 `cl` / `rc` / `nvcc` 环境就直接复用（不调用 `vcvars64.bat`）；否则自动 `call vcvars64.bat`；若注册表查询不可用导致 Windows SDK 的 `rc.exe` / `mt.exe` 没进 PATH，则**从文件系统**枚举 `%ProgramFiles(x86)%\Windows Kits\10\Include` 补齐 SDK 的 `PATH` / `INCLUDE` / `LIB`，避免 CMake 的 MSVC 编译检查失败。脚本最后用 `QZI_STAGE_CUDA=1` 把产物 stage 进 `artifacts/runtimes/win-x64/native/`。
 
-`ctest` 的 `qzi_abi_smoke` 会按 `health.reference_backend` 分支：reference 构建跑完整生成契约（PNG 签名、确定性、release、LoRA / 编辑 / 控制 / 高级编辑 / inpaint 参数引起的字节差异、RGB 与 RGBA 的 PNG colour type、`"model load"` 与 `"image encode"` phase、inpaint 的两个编码阶段），两种构建都跑 ABI 布局、六个能力位（`0x3F`）与六个扩展 layout、LoRA 裸文件名 / 长度 / scale 边界、编辑 / 控制 / 高级编辑 / inpaint / 身份参考参数边界、fp4 大小写校验以及 legacy backend 六个可选槽为 `NULL` 时的 `QZI_ERR_UNSUPPORTED`；真实构建**不加载多 GB 权重**。
+`ctest` 的 `qzi_abi_smoke` 会按 `health.reference_backend` 分支：reference 构建跑完整生成契约（PNG 签名、确定性、release、LoRA / 编辑 / 控制 / 高级编辑 / inpaint 参数引起的字节差异、RGB 与 RGBA 的 PNG colour type、`"model load"` 与 `"image encode"` phase、inpaint 的两个编码阶段），两种构建都跑 ABI 布局、七个能力位（`0x7F`）与七个扩展 layout、LoRA 裸文件名 / 长度 / scale 边界、Z-Image LoRA 名称 / scale 字节差异与 control/inpaint 带 LoRA 拒绝、编辑 / 控制 / 高级编辑 / inpaint / 身份参考参数边界、fp4 大小写校验以及 legacy backend 七个可选槽为 `NULL` 时的 `QZI_ERR_UNSUPPORTED`；真实构建**不加载多 GB 权重**。
 
 POSIX 构建额外注册两项 ICU 双路径检查（Windows 只有 `qzi_abi_smoke` 一项，因此 Linux `ctest` 是 3 项）：`posix_unicode_with_icu` 正常 `dlopen` 宿主 ICU，`posix_unicode_without_icu` 用 `-Wl,--wrap=dlopen` 让所有 `dlopen` 失败以走内置回退。测试源是 `native/tests/qzi_posix_unicode_check.c`，直接编译 `engine/platform/posix/qzen_posix_unicode.c`，不依赖 CUDA，所以 GPU-less CI 也会跑。两条路径必须同时满足字符分类、空白判断、含 U+1F98A 代理对的 UTF-8 ↔ UTF-16 字节级 round-trip、非法 UTF-8 报错与已组合文本 NFC 不变；唯一允许的差异是 `e + U+0301`：真实 ICU 组合为 `U+00E9`，回退按设计保持恒等。因为兼容层用 `pthread_once` 只解析一次 ICU，两项测试用两个独立可执行；链接器不支持 `--wrap` 时 CMake 打印 STATUS 并跳过回退变体，宿主无 ICU 时对应测试以退出码 77 记为 SKIP。
 
@@ -314,7 +327,7 @@ bash scripts/run-real-image-regression.sh --list
 bash scripts/run-real-image-regression.sh --out artifacts/regress/full
 ```
 
-用例矩阵在 `tools/RealImageRegression/cases.json`：qwen21 turbo 512 / 重复请求（确定性对照）/ LoRA scale 1.0 与 0.6 / 1024×1024 / base tier，以及 Z-Image bf16 512 与 1024、Nunchaku `r32` 与 `r256`。新增用例只需加一条 JSON；`--only <id>` 可重复用于挑选子集。
+用例矩阵在 `tools/RealImageRegression/cases.json`：qwen21 turbo 512 / 重复请求（确定性对照）/ LoRA scale 1.0 与 0.6 / 1024×1024 / base tier，以及 Z-Image bf16 512 与 1024、Nunchaku `r32` 与 `r256`，以及 Z-Image LoRA 用例（`zimage-bf16-lora-512`、`zimage-bf16-lora-half-512`、`zimage-bf16-lora-alpha32-512`、`zimage-nunchaku-r32-lora-512`）。新增用例只需加一条 JSON；`--only <id>` 可重复用于挑选子集。LoRA 与无 LoRA 输出必然不同，**不要**给 LoRA 用例设无 LoRA 的 `compare_with`；可用等价的 alpha/rank 与 scale 组合（如 `alpha = 32, rank = 64` @ scale 1.0 对比无 alpha @ scale 0.5）做字节一致对照。
 
 每个用例产出一个 PNG，外加 `report.md` / `report.json`，记录分辨率（从 PNG IHDR 读取并与请求比对）、字节数、SHA-256、耗时、phase 序列和引擎计数器。报告在**每个用例结束后增量落盘**，因此中途某个 CUDA 用例致命失败也不会丢掉已完成的结果。`compare_with` 用字节级 SHA-256 对照验证真实引擎的确定性；phase trace 里的 `ModelLoad` 用来实证 LoRA / tier / checkpoint 切换确实触发了权重重载。单用例超时由 `--timeout-minutes` 控制，默认 30 分钟。
 
@@ -322,10 +335,10 @@ bash scripts/run-real-image-regression.sh --out artifacts/regress/full
 
 ABI 是可替换的，`engine/` 只是本仓库提供的默认真实实现。
 
-- **路径 A：复用 `qzi.c` 控制层。** 实现 `qzi_backend` 的 13 个回调（末尾 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref` / `set_memory_profile` 六个槽可选，但必须在最后且顺序固定），在 `qzi_engine_create` 之前调用 `qzi_register_backend(&my_real_backend)`；vtable 会被复制，栈上对象也可以。[`integration/custom_backend_template.c`](../integration/custom_backend_template.c) 是可编译模板，留出了真实调用位置，并把尚未实现的 `generate_*` 委派给参考后端以便先验证 ABI；模板把六个可选槽位都显式留成 `NULL`，因此它只服务 t2i。
+- **路径 A：复用 `qzi.c` 控制层。** 实现 `qzi_backend` 的 14 个回调（末尾 `generate_qwen21_edit` / `generate_zimage_control` / `generate_qwen21_edit_ex` / `generate_zimage_inpaint` / `generate_qwen21_identity_ref` / `set_memory_profile` / `generate_zimage_lora` 七个槽可选，但必须在最后且顺序固定），在 `qzi_engine_create` 之前调用 `qzi_register_backend(&my_real_backend)`；vtable 会被复制，栈上对象也可以。[`integration/custom_backend_template.c`](../integration/custom_backend_template.c) 是可编译模板，留出了真实调用位置，并把尚未实现的 `generate_*` 委派给参考后端以便先验证 ABI；模板把七个可选槽位都显式留成 `NULL`，因此它只服务 t2i。
 - **路径 B：完全替换。** 自己实现并导出 `native/include/qzi.h` 的全部 `qzi_*` 函数，用 `QZI_NATIVE_LIBRARY` / `QziClientOptions.NativeLibraryPath` 指向它。代价是要自己实现单飞锁、校验、进度/取消、错误缓冲与缓冲区所有权。
 
-13 个回调的职责、参数校验规则与状态码分别见 [`NATIVE_ABI.md`](NATIVE_ABI.md) 与 [`PARAMETERS.md`](PARAMETERS.md)。
+14 个回调的职责、参数校验规则与状态码分别见 [`NATIVE_ABI.md`](NATIVE_ABI.md) 与 [`PARAMETERS.md`](PARAMETERS.md)。
 
 ## 常见坑
 
@@ -337,7 +350,7 @@ ABI 是可替换的，`engine/` 只是本仓库提供的默认真实实现。
 - **SM 架构**：默认列表覆盖 sm_80 → sm_121，设备不在其中时 native 初始化会打印明确的 rebuild 提示，而不是让所有 kernel 静默失败；本地可用脚本第一个参数（分号分隔的 SM 列表，如 `89`）只编一个架构加速。CUDA 12.x 不认识 Blackwell 架构时 CMake 会自动剔除，全部不支持才报错。
 - **reference / CUDA 产物混用**：两者同名但内容不同，务必用 `-cuda` 目录或 `QZI_STAGE_CUDA` 区分，否则「明明跑了 build 却还是噪点」。
 - **不要静默忽略非法参数**：Turbo 非 8 步、含 `fp4`（大小写不敏感）的 checkpoint、带路径 / `:` / 控制字符 / 超 255 字节的 LoRA、没有 LoRA 却带非 0 `lora_scale`，都必须明确失败；`steps` / `guidance` / `lora_scale` 的 `0` 是**默认值 sentinel**，不是「非法但被改成默认值」。编辑侧同理：`strength` / `masking_strength` 的 `0` 是 sentinel（分别 `0.75` / `1.0`），但**没有 mask 却带 `masking_strength`** 必须报错——否则它会被静默丢弃；参考图与 mask 尺寸不一致也必须在进队列之前拒绝。
-- **六个增量能力都不是默认存在**：旧版 v1 库不导出 `qzi_abi_features()` / `qzi_qwen21_edit_layout()` / `qzi_zimage_control_layout()` / `qzi_qwen21_edit_ex_layout()` / `qzi_zimage_inpaint_layout()` / `qzi_qwen21_identity_ref_layout()` / `qzi_memory_plan_layout()` / 五个 `qzi_generate_*()` 与 `qzi_engine_set_memory_profile()` / `qzi_engine_memory_plan()`；只有前三个增量的库也缺第四、第五、第六个的 layout 与导出。`.NET` 侧 `SupportsImageEditing` / `SupportsControlNet` / `SupportsAdvancedEditing` / `SupportsInpaint` / `SupportsIdentityReference` / `SupportsLowVram` 为 `false` 时不要调用对应 API（第三项前置依赖普通编辑、第四项前置依赖 ControlNet、第五、六项独立）。自定义 backend 把六个可选槽留 `NULL` 会得到 `QZI_ERR_UNSUPPORTED`，这是预期行为，不是崩溃。
+- **七个增量能力都不是默认存在**：旧版 v1 库不导出 `qzi_abi_features()` / `qzi_qwen21_edit_layout()` / `qzi_zimage_control_layout()` / `qzi_qwen21_edit_ex_layout()` / `qzi_zimage_inpaint_layout()` / `qzi_qwen21_identity_ref_layout()` / `qzi_memory_plan_layout()` / `qzi_zimage_lora_layout()` / 六个 `qzi_generate_*()`（含 `qzi_generate_zimage_lora()`）与 `qzi_engine_set_memory_profile()` / `qzi_engine_memory_plan()`；只有前三个增量的库也缺第四、第五、第六、第七个的 layout 与导出。`.NET` 侧 `SupportsImageEditing` / `SupportsControlNet` / `SupportsAdvancedEditing` / `SupportsInpaint` / `SupportsIdentityReference` / `SupportsLowVram` / `SupportsZImageLora` 为 `false` 时不要调用对应 API（第三项前置依赖普通编辑、第四项前置依赖 ControlNet、第五、六、七项独立）。自定义 backend 把七个可选槽留 `NULL` 会得到 `QZI_ERR_UNSUPPORTED`，这是预期行为，不是崩溃。Z-Image LoRA 仅支持纯 t2i：`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会在参数校验阶段抛 `ArgumentException`，不是静默丢弃。
 - **高级编辑是第三个增量能力，不是普通编辑的别名**：旧版 v1 库或只有第二个增量的库不导出 `qzi_qwen21_edit_ex_layout()` / `qzi_generate_qwen21_edit_ex()`，且 `qzi_abi_features()` 不带 `0x4`。`.NET` 侧 `SupportsAdvancedEditing` 为 `false` 时不要调用 `GenerateQwen21EditEx`；WebUI 会在 `/api/jobs` 提交前返回 `400`。能力探测还**依赖普通编辑能力**（高级请求内嵌 `qzi_qwen21_edit_request`），因此旧库上普通编辑可用、高级编辑不可用是预期状态。
 - **外扩的保真度是近似，不是逐像素复刻 WanGP**：WanGP 的 Qwen-Image 编辑是 condition-prefix 模型，参考 latent 作为注意力前缀，所以红色边距可以从纯噪声起步仍保住源图；本引擎是 img2img sampler（参考图即起点 latent），只能靠「边距与绘制区从全噪声起步、保留区 pin 到已知轨迹」近似。评估外扩质量时不要拿与 WanGP 的像素一致性当验收标准。
 - **LanPaint 的约束不要在 backend 里放宽**：`model_mode 2/3/4/5` 必须有 mask、不能与任何非零边距并用、两个 strength 必须为 `1.0`（`qzi.c` 已归一化）；`qzen_qwen21_pipeline.c` 在缺 `init_latent` / `latent_mask` 时会直接报 `denoise: LanPaint requires ...`，因为它的 Langevin 迭代需要一个可精修的遮罩区域。擅自去掉这些约束会静默产出无意义结果。
@@ -346,7 +359,8 @@ ABI 是可替换的，`engine/` 只是本仓库提供的默认真实实现。
 - **不要把未预处理的照片直接送进 C ABI / 核心库**：`control_type` 不触发任何姿态 / 边缘 / 深度估计，`control_rgb` 会按原样 VAE 编码。对齐 WanGP 的 `guide_preprocessing = "V"`，**直接调用 NuGet 包或 C ABI 的调用方**须自备已成形的 guide，否则生成结果只是「被一张照片轻微扰动」，不会得到结构控制。**这不等于要求 WebUI 用户手工预处理**：`QwenZImage.NET.WebUI` 在 host 层用 `POST /api/preprocess` 把普通照片转成 guide（对齐 WanGP `wgp.py::process_map_video_guide` 的 `P/D/E/S/C/V`），再把得到的栅格作为普通 `control_rgb` 提交；`preprocess_dir` / `QZI_PREPROCESS_DIR` 只被 WebUI 读取，native 引擎完全忽略。
 - **ControlNet 与常驻模型叠加显存**：Union 2.1 权重约 3.7 GiB，加上常驻 DiT 与文本塔，24 GiB 卡可能上传失败并退回 CPU hint 路径；这不是错误（结果正确但慢），但从 phase 耗时会明显看出差别。切换 Z-Image checkpoint 会释放 DiT，第一次再跑 ControlNet 会重新上传。
 - **主机内存与 block staging**：`qzen_zimage_block_forward_gpu_host()` 每个去噪步会被调用约 50 次（15 control layers 两遍 + 2+2 refiner + 主 DiT）。早期实现每次都 `malloc(seq*dim*2)` 再 `free`，在双份主机 / 设备权重（本机约 45 GiB 私有提交量）压力下，冷启动首个 ControlNet 请求偶发返回 `denoise: cannot stage Z-Image GPU input`。现在 `qzen_zimage_gpu` 持有 grow-only 的 `host_stage`，在 `qzen_zimage_gpu_reserve()` 里一次性按 `plane = seq*dim` 分配，`zimg_read_bf16_f32()` 与 `qzen_zimage_t_embedder_forward_gpu()` 复用它；`qzen_gpu_tensor_from_bf16()` / `qzen_gpu_tensor_read_bf16()` 都是同步 `cudaMemcpy`，H2D 与 D2H 共用同一主机缓冲是安全的。若在更小的机器上仍看到 `cannot allocate Z-Image host staging buffer`，错误会带出行数与 MiB，说明是宿主内存/提交上限不足，而不是 kernel 失败。
-- **LoRA 目录覆盖**：`qwen21_lora_dir` 不在 C ABI 里。用 `QwenZImage.config.json`、`QziClientOptions.Qwen21LoraDirectory` 或 `QZI_QWEN21_LORA_DIR` 指定；只改 `qzi_engine_config.qwen21_dir` 不会改变 LoRA 目录。目录未配置且有 LoRA 时返回 `QZI_ERR_NOT_CONFIGURED`。
-- **换 LoRA 很贵**：adapter / scale 变化会重新打开 DiT（分钟级），并额外上报一次 `"model load"`；批量任务尽量把同一 adapter 的请求排在一起。
+- **LoRA 目录覆盖**：`qwen21_lora_dir` 与 `zimage_lora_dir` 都不在 C ABI 请求结构里，也没有进 `qzi_engine_config`。用 `QwenZImage.config.json`、`QziClientOptions.Qwen21LoraDirectory` / `ZImageLoraDirectory` 或 `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_LORA_DIR` 指定；只改 `qzi_engine_config.qwen21_dir` / `qzen_init` 的目录参数不会改变 LoRA 目录。目录未配置且有 LoRA 时返回 `QZI_ERR_NOT_CONFIGURED`；Z-Image 适配器文件不存在返回 `QZI_ERR_INVALID_ARGUMENT`。
+- **换 LoRA 很贵**：Qwen21 与 Z-Image 的 adapter / scale 变化都会重新打开 DiT（分钟级），并额外上报一次 `"model load"`；批量任务尽量把同一 adapter 的请求排在一起。
+- **Z-Image LoRA 兼容性**：只接受 ComfyUI 风格键名（见「Z-Image LoRA（第七增量）」），BF16 / Quanto 权重就地合并，Nunchaku SVDQ int4 作为额外 BF16 低秩分支计算；DoRA（`dora_scale`）明确拒绝，不静默忽略。alpha/rank 缩放对齐 ComfyUI：有 `{module}.alpha` 时有效强度 `scale * alpha / rank`。
 - **`QZI_*` 仍是进程级变量，但不再互相串扰**：`QziClient` 只在 `qzi_engine_create()` 期间作用域发布、随后还原，native 在 `qzen_init()` 读取一次并快照；创建 engine 之后再改变量不会改变已有 engine。注意 GPU 侧的 `CUDA_VISIBLE_DEVICES` 与常驻 CUDA 上下文仍是进程级资源，多 `QziClient` 指向同一张卡仍须用 `QziGenerationQueue` 串行化（见上文「并发」）。
 - **许可**：`engine/` 是上游 MIT 代码的改名子集，分发时必须保留 [`engine/LICENSE`](../engine/LICENSE) 的版权与许可声明；仓库根 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 已列出全部第三方依赖。

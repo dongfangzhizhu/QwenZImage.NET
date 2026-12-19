@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-.NET 10 library wrapping **Qwen-Image 2.1** (Turbo / Base / LoRA / image editing / identity reference) and **Z-Image** (bf16 / Nunchaku int4 / ControlNet / mask inpainting). Managed code calls the in-process `QwenZImageNative` through source-generated P/Invoke — no Go, no sidecar service, and no HTTP or JSON hop on the generation path.
+.NET 10 library wrapping **Qwen-Image 2.1** (Turbo / Base / LoRA / image editing / identity reference) and **Z-Image** (bf16 / Nunchaku int4 / LoRA / ControlNet / mask inpainting). Managed code calls the in-process `QwenZImageNative` through source-generated P/Invoke — no Go, no sidecar service, and no HTTP or JSON hop on the generation path.
 
 - NuGet: <https://www.nuget.org/packages/QwenZImage.NET>
 - Repository: <https://github.com/dongfangzhizhu/QwenZImage.NET>
@@ -76,6 +76,7 @@ Three ways to construct the client:
 | Z-Image Turbo (bf16 / Nunchaku int4) | `GenerateZImage(Async)` · `ZImageOptions` |
 | Z-Image ControlNet Union 2.1 | `GenerateZImageControl(Async)` · `ZImageControlOptions` |
 | Z-Image mask inpainting | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
+| Z-Image LoRA (plain t2i; bf16 / Nunchaku int4) | `GenerateZImage(Async)` · `ZImageOptions.Lora` |
 | Low-VRAM memory profiles | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
 | Serial queue / cancellation / retry / progress events | `QziGenerationQueue` |
 | Zero-copy streaming output | `WriteTo(Async)` |
@@ -87,12 +88,14 @@ The features above are additive ABI v1 exports. Probe before calling; `SupportsI
 ```text
 SupportsImageEditing   SupportsControlNet       SupportsAdvancedEditing
 SupportsInpaint        SupportsIdentityReference SupportsLowVram
+SupportsZImageLora
 ```
 
 ### Key semantics
 
 - **Identity reference**: follows Wan2GP `image_refs` with 1–10 weighted reference images. The real CUDA backend starts from pure noise and conditions on both VAE reference latents and the full Qwen3-VL vision tower (`<|image_pad|>` + deepstack + image-grid mRoPE); the DiT uses Wan2GP's 4-slot joint expansion.
 - **Low-VRAM profiles**: `auto` resolves from device VRAM; `high` / `balanced` / `low` / `lowest` adjust the CUDA allocator release threshold (24 GiB default, 256 MiB for `lowest`) and the reference encode cap (768 → 512 / 384 px). `low` / `lowest` also enable per-block DiT swapping: only one layer stays on the GPU while the other 31 stream from the checkpoint per step, reducing DiT VRAM from about 6.8 GiB to about 0.2 GiB. Output is numerically equivalent rather than byte-identical: at 512×512 with the same seed the measured drift vs `high` is 1.28/255 mean absolute pixel difference (PSNR 36.2 dB), and the process GPU peak drops from 9,958 MiB to 3,494 MiB; requests with LoRA fall back to fully resident. The WebUI exposes a `VRAM: ...` selector in the header.
+- **Z-Image LoRA**: `ZImageOptions.Lora` / `LoraScale` apply a ComfyUI-style `.safetensors` adapter from `zimage_lora_dir` to plain text-to-image only (`ZImageControlOptions` / `ZImageInpaintOptions` reject `Lora`). BF16 / Quanto weights are merged in place as BF16 (`W + strength * up @ down`); Nunchaku SVDQ int4 keeps its 4-bit pack and adds an additive BF16 low-rank branch. Key names accept optional `transformer.` / `diffusion_model.` prefixes, `.lora_A.weight` / `.lora.down.weight` style aliases, block plus non-block projections, and `{module}.alpha` scaling (`effective = scale * alpha / rank`, matching ComfyUI); DoRA (`dora_scale`) is explicitly rejected. Switching adapter or scale reloads the DiT (`ModelLoad`). Probe `SupportsZImageLora` before use.
 - **Control images**: the core library consumes raw rasters and performs no pose / edge / depth estimation; the WebUI turns ordinary photos into guides.
 - **Concurrency**: one engine serves one request at a time; a concurrent call returns `QZI_ERR_BUSY`. Use `QziGenerationQueue` for multiple callers — it provides `Queued / Running / Done / Error / Cancelled` states, `WatchAsync()` events, cancellation and retry.
 
@@ -162,6 +165,7 @@ On Windows, `scripts/run-performance-benchmark.ps1` (or `scripts/run-performance
   "zimage_dir": "/models/zimage",
   "zimage_nunchaku_dir": "/models/zimage_nunchaku",
   "zimage_control_dir": "/models/zimage/control_union_2.1.safetensors",
+  "zimage_lora_dir": "/models/zimage/loras",
   "zimage_dit_dir": "/models/zimage/dit_fp8.safetensors",
   "zimage_vae_dir": "/models/zimage/vae_gguf.gguf",
   "zimage_text_dir": "/models/zimage/text_int8",
@@ -181,7 +185,7 @@ On Windows, `scripts/run-performance-benchmark.ps1` (or `scripts/run-performance
 | `QZI_NATIVE_LIBRARY` | Native library path (e.g. switch to a CUDA build) |
 | `QZI_REQUIRE_REAL_BACKEND` | Set to `1` to reject the reference backend |
 | `QZI_QWEN21_DIR` / `QZI_QWEN21_LORA_DIR` | Qwen-Image 2.1 weight / LoRA directories |
-| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` | Z-Image default / Nunchaku / ControlNet weight paths |
+| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` / `QZI_ZIMAGE_LORA_DIR` | Z-Image default / Nunchaku / ControlNet / LoRA weight paths |
 | `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | Per-component Z-Image overrides (BF16 / FP8 / GGUF / INT4 / INT8) |
 | `QZI_MODEL_CACHE` | Text encoding cache directory |
 | `QZI_DEVICE_ID` | GPU device index |
@@ -189,14 +193,14 @@ On Windows, `scripts/run-performance-benchmark.ps1` (or `scripts/run-performance
 
 ## Model weights
 
-**Neither the repository nor the NuGet package distributes model weights.** The bundled WebUI provides a Models panel covering the full set used by WanGP (6 groups / 32 files, URLs taken from WanGP's `https://huggingface.co/<repo>/resolve/main/<path>`):
+**Neither the repository nor the NuGet package distributes model weights.** The bundled WebUI provides a Models panel covering the full set used by WanGP (7 groups / 33 files, URLs taken from WanGP's `https://huggingface.co/<repo>/resolve/main/<path>`):
 
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/models/download` | Download with HTTP `Range` / `If-Range` resume (`.qzi-part` + `.qzi-etag`), length validation and atomic replacement |
 | `POST /api/models/control` | pause / resume / reset |
 | `GET /api/models/manual` | Exact URL, `curl -L -C -` command and config snippet per file |
-| `GET` / `POST /api/models/config` | Read-only preview / atomic rewrite of the 6 directory keys (only with `{"apply":true}`), returns `restart_required` |
+| `GET` / `POST /api/models/config` | Read-only preview / atomic rewrite of the 7 directory keys (only with `{"apply":true}`), returns `restart_required` |
 
 `QZI_HF_MIRROR` rewrites only the fixed Hugging Face prefix. Downloads live only in `QwenZImage.NET.WebUI` (not packaged); the browser can submit file IDs / variants only, never URLs or target paths. See [docs/WEBUI.md](docs/WEBUI.md).
 
@@ -219,6 +223,7 @@ Rules are validated in both .NET and native layers, so clearly invalid requests 
 | Qwen21 | Width / height multiples of 32, `32..2048`, area ≤ `2048×2048`; Turbo fixed at 8 steps / guidance 1.0; Base supports steps 1..50 / guidance 1..20 |
 | Qwen21 LoRA | `lora` must be a bare file name (≤ 255 UTF-8 bytes); `lora_scale` in `[0.05, 4]` |
 | ZImage | Width / height multiples of 16, `16..2048`, area ≤ `2048×2048`; `checkpoint` supports `bf16` / `nunchaku` / `nunchaku-<pack>`; fp4 is unsupported; Turbo fixed at 8 steps with no CFG branch |
+| ZImage LoRA | Plain text-to-image only (ControlNet / inpaint reject `Lora`); `lora` is a bare file name (≤ 255 UTF-8 bytes) resolved in `zimage_lora_dir`; `lora_scale ∈ [0.05, 4]` (0 = default 1.0), non-zero scale requires `lora`; DoRA adapters are rejected |
 | Edit / ControlNet | Reference and control images are planar RGB8 (≤ 4096 per side, ≤ `2048²` total pixels); masks are single-channel; `ControlType` is descriptive metadata; `ControlScale ∈ [0.05, 2.0]` (default 0.65) |
 | Common | Prompt non-empty and ≤ 16384 UTF-8 bytes; `flags` must be 0; `steps=0` / `guidance=0` / `lora_scale=0` mean "use default / no adapter" |
 
@@ -265,6 +270,7 @@ The CUDA build defaults to a fat binary covering Ampere through Blackwell. `QziC
 - **Qwen-Image 2.1 parity and speed** — default text-tower front/back truncation (`drop_idx = 14`, `QZEN_Q21_POST_DROP`), 36-layer RAM-resident text cache (`QZEN_TEXT_RAM_CACHE`), fixed multi-reference identity conditioning, multi-image `cu_seqlens` segmented attention, GPU 3D→1D RoPE residue, Base CFG + identity crashes, CFG norm rescaling (`QZEN_Q21_CFG_NORM`), Red Canvas margin/step alignment, arbitrary-rank LoRA, `img_mlp.*` merging and fused VAE `rms_norm_silu`.
 - **Z-Image and quantized loaders** — fixed the `hidden_states[-2]` text-layer offset, asymmetric encoder downsampling padding `(0,1,0,1)`, full FP8 E4M3 range with 128×128 block scaling, GGUF Q4_0/Q4_1/Q5_0/Q5_1 offset overrides plus Q2_K/Q3_K; stream-ordered async modulation upload (264 sync stalls removed per image), cached VAE, text-encoder reuse across `bf16 ↔ nunchaku` switches, OpenMP Nunchaku packing.
 - **SDK / queue** — mid-step cooperative cancellation for Qwen-Image 2.1 and Z-Image; startup resolves the default `memory_profile` from live VRAM; complete config chain for the four Z-Image per-component overrides; `QziGenerationQueue` uses an immutable snapshot under lock, bounded channel and event-driven `WaitForIdleAsync`; `QziRasterImage` uses `ArrayPool` and supports palette (`PLTE`/`tRNS`) and 16-bit PNG; `qzi_png` uses streaming CRC32 with a thread-safe table.
+- **Z-Image LoRA** — additive ABI v1 increment (`QZI_FEATURE_ZIMAGE_LORA = 0x40`, `qzi_generate_zimage_lora()`): ComfyUI-compatible key names (block + non-block projections, prefixes and aliases), `alpha/rank` scaling, BF16 in-place merge plus Nunchaku SVDQ int4 low-rank branch; DoRA explicitly rejected; WebUI shows the LoRA field only for plain Z-Image t2i when `supports_zimage_lora` is reported.
 - **WebUI security and preprocessing** — local file paths for `identity_refs` are blocked by default (base64 / data URLs only; opt in with `QZI_WEBUI_ALLOW_LOCAL_PATHS=1`), state-changing `GET /api/unload` removed (POST only), sanitised 500 responses, `WebUiConfig` preserved `memory_profile`, downloader resets stale fragments on HTTP 416, DWPose RGB→BGR and empty-pose fixes plus hand/face keypoints.
 
 0.3.x added the full Qwen3-VL vision tower for identity reference, true low-VRAM block swap and per-component Z-Image overrides.

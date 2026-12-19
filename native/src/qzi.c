@@ -808,6 +808,65 @@ static void qzi_normalize_zimage_inpaint(const qzi_zimage_inpaint_request *reque
     out->flags = 0;
 }
 
+/* ---- Z-Image LoRA adapters (seventh additive ABI v1 increment) ----------- */
+
+/* The embedded t2i request is validated by qzi_validate_zimage() first; the
+ * adapter rules mirror the Qwen-Image 2.1 LoRA checks exactly: a bare file
+ * name (<=255 bytes, no path separators, '..' or control characters) and a
+ * finite scale in [0.05, 4] where 0 is the "engine default 1.0" sentinel and
+ * a nonzero scale requires an adapter. Never coerced. */
+qzi_status qzi_validate_zimage_lora(const qzi_zimage_lora_request *request,
+                                    char *error, size_t error_cap)
+{
+    qzi_status s;
+    const char *lora;
+    float scale;
+    if (!request) {
+        qzi_set_error(error, error_cap, "zimage lora request is NULL");
+        return QZI_ERR_INVALID_ARGUMENT;
+    }
+    if (request->flags != 0) {
+        qzi_set_error(error, error_cap, "zimage lora request flags must be 0");
+        return QZI_ERR_INVALID_ARGUMENT;
+    }
+    s = qzi_validate_zimage(&request->base, error, error_cap);
+    if (s != QZI_OK) return s;
+    lora = (request->lora && *request->lora) ? request->lora : NULL;
+    scale = request->lora_scale;
+    if (lora && !no_path_separators(lora)) {
+        qzi_set_error_fmt(error, error_cap,
+            "lora must be a bare file name of at most %u bytes "
+            "(no path separators, ':', '..' or control characters)",
+            (unsigned)QZI_LORA_NAME_MAX);
+        return QZI_ERR_INVALID_ARGUMENT;
+    }
+    if (scale != 0.0f) {
+        if (!lora) {
+            qzi_set_error(error, error_cap,
+                "lora_scale requires lora; otherwise it would be silently dropped");
+            return QZI_ERR_INVALID_ARGUMENT;
+        }
+        if (!(scale >= 0.05f && scale <= 4.0f)) {
+            qzi_set_error(error, error_cap,
+                "lora_scale must be finite and in 0.05..4 (or 0 for the default 1.0)");
+            return QZI_ERR_INVALID_ARGUMENT;
+        }
+    }
+    return QZI_OK;
+}
+
+/* Resolve the ABI's zero-valued strength sentinel once, before any backend
+ * sees the request, so C and .NET callers agree on the effective value. */
+static void qzi_normalize_zimage_lora(const qzi_zimage_lora_request *request,
+                                      qzi_zimage_lora_request *out)
+{
+    *out = *request;
+    out->lora = (request->lora && *request->lora) ? request->lora : NULL;
+    if (out->lora && out->lora_scale == 0.0f) out->lora_scale = 1.0f;
+    if (!out->lora) out->lora_scale = 0.0f;
+    out->flags = 0;
+}
+
 /* ---- backend registration ---------------------------------------------- */
 
 #ifdef QZI_HAS_REAL_BACKEND
@@ -839,7 +898,8 @@ QZI_API uint32_t qzi_abi_features(void)
 {
     return QZI_FEATURE_QWEN21_EDIT | QZI_FEATURE_ZIMAGE_CONTROL |
            QZI_FEATURE_QWEN21_EDIT_ADV | QZI_FEATURE_ZIMAGE_INPAINT |
-           QZI_FEATURE_QWEN21_IDENTITY_REF | QZI_FEATURE_LOW_VRAM;
+           QZI_FEATURE_QWEN21_IDENTITY_REF | QZI_FEATURE_LOW_VRAM |
+           QZI_FEATURE_ZIMAGE_LORA;
 }
 
 QZI_API size_t qzi_qwen21_edit_layout(void)
@@ -870,6 +930,11 @@ QZI_API size_t qzi_qwen21_identity_ref_layout(void)
 QZI_API size_t qzi_memory_plan_layout(void)
 {
     return sizeof(qzi_memory_plan);
+}
+
+QZI_API size_t qzi_zimage_lora_layout(void)
+{
+    return sizeof(qzi_zimage_lora_request);
 }
 
 QZI_API const char *qzi_status_text(qzi_status status)
@@ -1381,6 +1446,38 @@ QZI_API qzi_status qzi_generate_qwen21_identity_ref(
     status = engine->backend.generate_qwen21_identity_ref(
         engine->context, &normalized, callbacks, out_image, error, error_cap);
     return generation_leave(engine, status, out_image, QZI_MODEL_QWEN21,
+                            error, error_cap);
+}
+
+QZI_API qzi_status qzi_generate_zimage_lora(qzi_engine *engine,
+                                             const qzi_zimage_lora_request *request,
+                                             const qzi_callbacks *callbacks,
+                                             qzi_image *out_image,
+                                             char *error, size_t error_cap)
+{
+    qzi_status status;
+    qzi_zimage_lora_request normalized;
+    if (!engine || !out_image || !error || error_cap == 0) {
+        qzi_set_error(error, error_cap,
+                      "engine, out_image and error buffer are required");
+        return QZI_ERR_INVALID_ARGUMENT;
+    }
+    memset(out_image, 0, sizeof(*out_image));
+    error[0] = '\0';
+    status = qzi_validate_zimage_lora(request, error, error_cap);
+    if (status != QZI_OK) { stats_inc_rejected(engine); return status; }
+    if (!engine->backend.generate_zimage_lora) {
+        stats_inc_rejected(engine);
+        qzi_set_error(error, error_cap,
+            "the registered native backend does not implement Z-Image LoRA");
+        return QZI_ERR_UNSUPPORTED;
+    }
+    qzi_normalize_zimage_lora(request, &normalized);
+    if (!generation_enter(engine, error, error_cap)) return QZI_ERR_BUSY;
+    status = engine->backend.generate_zimage_lora(engine->context, &normalized,
+                                                   callbacks, out_image, error,
+                                                   error_cap);
+    return generation_leave(engine, status, out_image, QZI_MODEL_ZIMAGE,
                             error, error_cap);
 }
 

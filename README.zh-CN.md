@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-.NET 10 库，封装 **Qwen-Image 2.1**（Turbo / Base / LoRA / 图像编辑 / 身份参考）与 **Z-Image**（bf16 / Nunchaku int4 / ControlNet / 遮罩重绘）。托管代码通过源生成的 P/Invoke 直接调用进程内的 `QwenZImageNative`：生成路径里没有 Go、没有 sidecar 服务、没有 HTTP 或 JSON 跳转。
+.NET 10 库，封装 **Qwen-Image 2.1**（Turbo / Base / LoRA / 图像编辑 / 身份参考）与 **Z-Image**（bf16 / Nunchaku int4 / LoRA / ControlNet / 遮罩重绘）。托管代码通过源生成的 P/Invoke 直接调用进程内的 `QwenZImageNative`：生成路径里没有 Go、没有 sidecar 服务、没有 HTTP 或 JSON 跳转。
 
 - NuGet：<https://www.nuget.org/packages/QwenZImage.NET>
 - 仓库：<https://github.com/dongfangzhizhu/QwenZImage.NET>
@@ -76,23 +76,26 @@ Console.WriteLine(client.GetHealth().IsReferenceBackend
 | Z-Image Turbo（bf16 / Nunchaku int4） | `GenerateZImage(Async)` · `ZImageOptions` |
 | Z-Image ControlNet Union 2.1 | `GenerateZImageControl(Async)` · `ZImageControlOptions` |
 | Z-Image 遮罩重绘 | `GenerateZImageInpaint(Async)` · `ZImageInpaintOptions` |
+| Z-Image LoRA（纯文生图；bf16 / Nunchaku int4） | `GenerateZImage(Async)` · `ZImageOptions.Lora` |
 | 低显存 / 内存 profile | `SetMemoryProfile` / `GetMemoryPlan` · `QziMemoryProfile` |
 | 串行队列 / 取消 / 重试 / 进度事件 | `QziGenerationQueue` |
 | 零拷贝直写流 | `WriteTo(Async)` |
 
 ### 可选能力探测
 
-上表前八项是 ABI v1 的可选导出，用下列属性探测后再调用；`SupportsInpaint` 依赖 `SupportsControlNet`。
+上表前九项是 ABI v1 的可选导出，用下列属性探测后再调用；`SupportsInpaint` 依赖 `SupportsControlNet`。
 
 ```text
 SupportsImageEditing   SupportsControlNet       SupportsAdvancedEditing
 SupportsInpaint        SupportsIdentityReference SupportsLowVram
+SupportsZImageLora
 ```
 
 ### 关键语义
 
 - **身份参考**：对齐 Wan2GP `image_refs`，支持 1–10 张带权重的参考图与编码上限。真实 CUDA 后端从纯噪声起步，用 VAE 参考 latent 与完整 Qwen3-VL 视觉塔（`<|image_pad|>` + deepstack + 图像 grid mRoPE）双条件化；DiT 采用 Wan2GP 的 4-slot joint 展开，可同时锁脸与大改服装。
 - **低显存 profile**：`auto` 按设备总显存选择预算；`high` / `balanced` / `low` / `lowest` 调整 CUDA 分配器释放阈值（默认 24 GiB，`lowest` 为 256 MiB）与参考图编码上限（768 → 512 / 384 px）。`low` / `lowest` 还启用真正的 **DiT 逐块换入换出**（mmgp block swapping）：GPU 只保留 1 层 INT8 权重，其余 31 层每步从 checkpoint 换入，DiT 显存从 6.8 GiB 降到约 0.2 GiB；输出数值等价但非逐字节一致（512² 同种子实测与 `high` 平均像素差 1.28/255、PSNR 36.2 dB，进程 GPU 峰值由 9,958 MiB 降至 3,494 MiB）；带 LoRA 时自动回退常驻。WebUI 顶栏提供 `VRAM: ...` 下拉。
+- **Z-Image LoRA**：`ZImageOptions.Lora` / `LoraScale` 从 `zimage_lora_dir` 加载 ComfyUI 风格的 `.safetensors` adapter，仅支持纯文生图（`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被拒绝）。BF16 / Quanto 权重就地合并为 BF16（`W + strength * up @ down`）；Nunchaku SVDQ int4 保留 4-bit pack，额外挂可加 BF16 低秩分支。键名支持可选的 `transformer.` / `diffusion_model.` 前缀、`.lora_A.weight` / `.lora.down.weight` 等别名、block 与非 block 投影，以及 `{module}.alpha` 缩放（有效强度 `scale * alpha / rank`，对齐 ComfyUI）；DoRA（`dora_scale`）明确拒绝。切换 adapter 或 scale 会重新加载 DiT（`ModelLoad`）。调用前先探测 `SupportsZImageLora`。
 - **控制图**：核心库按 **raw raster** 语义消费，不做姿态 / 边缘 / 深度估计；WebUI 负责把上传的普通照片预处理成 guide。
 - **并发**：一个 engine 同时只服务一个请求，并发会返回 `QZI_ERR_BUSY`。多调用方请用 `QziGenerationQueue` 串行分发；它提供 `Queued / Running / Done / Error / Cancelled` 状态、`WatchAsync()` 事件流、取消与重试。
 
@@ -162,6 +165,7 @@ Windows 下可直接运行 `scripts/run-performance-benchmark.ps1`（或双击 `
   "zimage_dir": "/models/zimage",
   "zimage_nunchaku_dir": "/models/zimage_nunchaku",
   "zimage_control_dir": "/models/zimage/control_union_2.1.safetensors",
+  "zimage_lora_dir": "/models/zimage/loras",
   "zimage_dit_dir": "/models/zimage/dit_fp8.safetensors",
   "zimage_vae_dir": "/models/zimage/vae_gguf.gguf",
   "zimage_text_dir": "/models/zimage/text_int8",
@@ -181,7 +185,7 @@ Windows 下可直接运行 `scripts/run-performance-benchmark.ps1`（或双击 `
 | `QZI_NATIVE_LIBRARY` | 指定 native 库路径（切换到 CUDA 构建） |
 | `QZI_REQUIRE_REAL_BACKEND` | 设为 `1` 时禁止加载参考后端 |
 | `QZI_QWEN21_DIR` / `QZI_QWEN21_LORA_DIR` | Qwen-Image 2.1 权重 / LoRA 目录 |
-| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` | Z-Image 默认 / Nunchaku / ControlNet 权重路径 |
+| `QZI_ZIMAGE_DIR` / `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_ZIMAGE_CONTROL_DIR` / `QZI_ZIMAGE_LORA_DIR` | Z-Image 默认 / Nunchaku / ControlNet / LoRA 权重路径 |
 | `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | 逐组件覆盖 Z-Image DiT / VAE / text encoder / tokenizer，支持 BF16 / FP8 / GGUF / 现有 INT4、INT8 |
 | `QZI_MODEL_CACHE` | 文本编码缓存目录 |
 | `QZI_DEVICE_ID` | GPU 设备号 |
@@ -189,14 +193,14 @@ Windows 下可直接运行 `scripts/run-performance-benchmark.ps1`（或双击 `
 
 ## 模型权重
 
-**仓库与 NuGet 包都不分发权重。** 仓库自带的 WebUI 提供 Models 面板，覆盖 WanGP 用到的全部权重（6 组 / 32 个文件，地址取自 WanGP 源码的 `https://huggingface.co/<repo>/resolve/main/<path>`）：
+**仓库与 NuGet 包都不分发权重。** 仓库自带的 WebUI 提供 Models 面板，覆盖 WanGP 用到的全部权重（7 组 / 33 个文件，地址取自 WanGP 源码的 `https://huggingface.co/<repo>/resolve/main/<path>`）：
 
 | 端点 | 作用 |
 | --- | --- |
 | `POST /api/models/download` | 下载；`.qzi-part` + `.qzi-etag` 配合 HTTP `Range` / `If-Range` 断点续传，校验长度后原子替换 |
 | `POST /api/models/control` | pause / resume / reset |
 | `GET /api/models/manual` | 返回每个文件的精确地址、`curl -L -C -` 命令与配置片段 |
-| `GET` / `POST /api/models/config` | 只读预览 / 带 `{"apply":true}` 才备份并原子写回 6 个目录键，返回 `restart_required` |
+| `GET` / `POST /api/models/config` | 只读预览 / 带 `{"apply":true}` 才备份并原子写回 7 个目录键，返回 `restart_required` |
 
 `QZI_HF_MIRROR` 只重写固定的 Hugging Face 前缀。下载功能仅存在于 `QwenZImage.NET.WebUI`（不打包）；浏览器只能提交文件 id / variant，不能指定 URL 或目标路径。详见 [docs/WEBUI.md](docs/WEBUI.md)。
 
@@ -219,6 +223,7 @@ ASP.NET Core Minimal API，Windows / Linux 同一套代码，提供 health、pre
 | Qwen21 | 宽高为 32 的倍数、`32..2048`、面积 ≤ `2048×2048`；Turbo 固定 8 步 / guidance 1.0，Base 为 steps 1..50 / guidance 1..20 |
 | Qwen21 LoRA | `lora` 必须是裸文件名（≤ 255 UTF-8 字节），`lora_scale ∈ [0.05, 4]` |
 | ZImage | 宽高为 16 的倍数、`16..2048`、面积 ≤ `2048×2048`；`checkpoint` 支持 `bf16` / `nunchaku` / `nunchaku-<pack>`，不支持 fp4；Turbo 固定 8 步、无 CFG 分支 |
+| ZImage LoRA | 仅纯文生图（ControlNet / inpaint 带 `Lora` 拒绝）；`lora` 为裸文件名（≤ 255 UTF-8 字节），在 `zimage_lora_dir` 下解析；`lora_scale ∈ [0.05, 4]`（0 = 默认 1.0），没有 `lora` 时禁止非零 scale；DoRA adapter 拒绝 |
 | 编辑 / ControlNet | 参考图与控制图为平面 RGB8（每边 ≤ 4096、总像素 ≤ `2048²`），mask 为单通道；`ControlType` 是描述性元数据，核心库不跑预处理器；`ControlScale ∈ [0.05, 2.0]`（默认 0.65） |
 | 通用 | prompt 非空且 ≤ 16384 UTF-8 字节，`flags` 必须为 0；`steps=0` / `guidance=0` / `lora_scale=0` 表示「用默认值 / 无 adapter」 |
 
@@ -265,6 +270,7 @@ CUDA 构建默认产出覆盖 Ampere → Blackwell 的 fat binary。通过 `QziC
 - **Qwen-Image 2.1 对齐与提速** — 文本编码默认前向后裁切（`drop_idx = 14`，`QZEN_Q21_POST_DROP`）与 36 层内存常驻缓存（`QZEN_TEXT_RAM_CACHE`）；修复多图身份参考 `visual_canvas` 覆盖、多图 `cu_seqlens` 分段注意力、GPU 3D→1D RoPE 残留、Base CFG + IdentityRef 崩溃、CFG 范数重缩放（`QZEN_Q21_CFG_NORM`）、Red Canvas 外扩步数/噪声对齐、LoRA 任意 rank 与 `img_mlp.*` 合并，以及 VAE 融合 `rms_norm_silu`。
 - **Z-Image 与量化加载器** — 修复 `hidden_states[-2]` 文本层偏移（默认 35 层）、编码器下采样不对称填充 `(0,1,0,1)`、FP8 E4M3 完整范围与 128×128 块缩放、GGUF Q4_0/Q4_1/Q5_0/Q5_1 偏移覆盖并补齐 Q2_K/Q3_K；调制参数改为 stream-ordered 异步上传（消除 264 次/图同步阻塞）、缓存 VAE、切换 `bf16 ↔ nunchaku` 复用文本编码器、OpenMP 并行化 Nunchaku pack。
 - **SDK / 队列** — 打通 Qwen-Image 2.1 与 Z-Image 中步协作取消；启动时按 live VRAM 解析默认 `memory_profile`；4 个 Z-Image 逐组件覆盖接入完整 `QziConfig` → `QziClientOptions` → `NativeConfigScope` 链路；`QziGenerationQueue` 改为加锁不可变快照 + 有界频道 + 事件驱动 `WaitForIdleAsync`；`QziRasterImage` 接入 `ArrayPool` 并支持调色板（`PLTE`/`tRNS`）与 16-bit PNG；`qzi_png` 改为零拷贝流式 CRC32 与线程安全静态表。
+- **Z-Image LoRA** — 第七个 ABI v1 增量（`QZI_FEATURE_ZIMAGE_LORA = 0x40`、`qzi_generate_zimage_lora()`）：ComfyUI 兼容键名（block + 非 block 投影、前缀与别名）、`alpha/rank` 缩放、BF16 就地合并与 Nunchaku SVDQ int4 低秩分支；DoRA 明确拒绝；WebUI 仅在纯 Z-Image 文生图且上报 `supports_zimage_lora` 时显示 LoRA 字段。
 - **WebUI 安全与预处理对齐** — 修复 `identity_refs` 任意本地 PNG 路径读取漏洞（默认仅允许 base64/data URL，可通过 `QZI_WEBUI_ALLOW_LOCAL_PATHS=1` 显式开启）；移除状态修改型 `GET /api/unload`（仅保留 `POST /api/unload`）；脱敏 500 响应；`WebUiConfig` 保留 `memory_profile`；下载器支持 HTTP `416` 自动清空残片重下；DWPose 修复 RGB→BGR、无人返回黑图并补齐手部/面部关键点。
 
 0.3.x 引入了完整 Qwen3-VL 视觉塔（身份参考）、真正的低显存逐块换入换出与 Z-Image 逐组件覆盖。

@@ -168,7 +168,8 @@ current directory, up to 8 parent levels above either (so the solution-root
 file is found even though `dotnet run` starts the app in the project
 directory), then at `~/.config/QwenZImage/config.json`; use `QZI_CONFIG` or
 `--config <path>` to be explicit. Its `qwen21_dir`, `zimage_dir`,
-`zimage_nunchaku_dir`, `qwen21_lora_dir` and `text_cache_dir` keys point at
+`zimage_nunchaku_dir`, `qwen21_lora_dir`, `zimage_lora_dir` and
+`text_cache_dir` keys point at
 model packs you supply yourself — the repository and NuGet package contain no
 weights. See [ENGINE_INTEGRATION.md](ENGINE_INTEGRATION.md) for the full
 configuration contract and the real backend's call chain.
@@ -198,7 +199,7 @@ unchanged.
 | `--models <path>` | — | Override both model pack directories (`qwen21_dir` / `zimage_dir`) |
 | `QZI_MODEL_DIR` | from config | `QziClientOptions.Qwen21Directory` / `ZImageDirectory` |
 | `QZI_QWEN21_DIR` / `QZI_ZIMAGE_DIR` | from config | Per-model directory overrides |
-| `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_QWEN21_LORA_DIR` | from config | Pack directories for LoRA / Nunchaku weights. Read by both `QziConfig` and the native config loader; code-level `QziClientOptions` values are scoped through these variables during engine creation so the engine sees them |
+| `QZI_ZIMAGE_NUNCHAKU_DIR` / `QZI_QWEN21_LORA_DIR` / `QZI_ZIMAGE_LORA_DIR` | from config | Pack directories for LoRA / Nunchaku weights. Read by both `QziConfig` and the native config loader; code-level `QziClientOptions` values are scoped through these variables during engine creation so the engine sees them. `QZI_ZIMAGE_LORA_DIR` feeds the seventh ABI increment (Z-Image LoRA on plain t2i) |
 | `QZI_ZIMAGE_CONTROL_DIR` | from config | `zimage_control_dir`: path to the Z-Image Turbo Fun ControlNet Union 2.1 `.safetensors`. Only needed for `zimage-control` jobs; missing → `QZI_ERR_NOT_CONFIGURED` |
 | `QZI_ZIMAGE_DIT_DIR` / `QZI_ZIMAGE_VAE_DIR` / `QZI_ZIMAGE_TEXT_DIR` / `QZI_ZIMAGE_TOKENIZER_PATH` | from config | Component-level overrides for Z-Image DiT / VAE / text encoder / tokenizer. Each accepts a file or directory; paths win over the `Checkpoint`-derived pack layout. Use the tokenizer override when the text encoder is a single FP8/GGUF file. See [PARAMETERS.md](PARAMETERS.md) |
 | `QZI_MODEL_CACHE` | from config | Text-encoder cache directory |
@@ -231,7 +232,7 @@ Go WebUI wire format. Errors use `{"error": "...", "detail": "..."}`.
 
 | Method | Path | Description |
 | --- | --- | --- |
-| `GET` | `/api/health` | WebUI + native engine status, `transport`, `config_path`, output/model dirs, uptime, `supports_image_editing`, `supports_controlnet`, `supports_advanced_editing`, `supports_inpaint`, `supports_identity_reference`, `supports_low_vram`, `engine.memory_profile` / `pool_release_mib` / `reference_encode_cap` / `free_vram_mib` / `total_vram_mib` and the `preprocessing` capability block |
+| `GET` | `/api/health` | WebUI + native engine status, `transport`, `config_path`, output/model dirs, uptime, `supports_image_editing`, `supports_controlnet`, `supports_advanced_editing`, `supports_inpaint`, `supports_identity_reference`, `supports_low_vram`, `supports_zimage_lora`, `engine.memory_profile` / `pool_release_mib` / `reference_encode_cap` / `free_vram_mib` / `total_vram_mib` and the `preprocessing` capability block |
 | `POST` | `/api/memory-profile` | `{"profile":"auto|high|balanced|low|lowest"}` — switch the low-VRAM budget at runtime; returns the resolved plan. `400` on an unsupported library, invalid profile or busy engine |
 | `GET` | `/api/preprocess` | `{"available":true,"modes":[...],"learned":{...}}` — available guide operators and discovered WanGP ONNX assets |
 | `POST` | `/api/preprocess` | Turn an uploaded photo into a ControlNet guide PNG (see [Guide preprocessing](#guide-preprocessing-getpost-apipreprocess)) |
@@ -336,13 +337,14 @@ manifest derived from the local WanGP sources (`defaults/*.json`, the model
 handlers and `preprocessing/*/assets.py`), so the browser can only choose file
 ids and a variant — it can never submit an arbitrary URL or destination path.
 
-The manifest covers six groups / 32 files:
+The manifest covers seven groups / 33 files:
 
 | Group id | Config key | Contents |
 | --- | --- | --- |
 | `qwen21` | `qwen21_dir` | Qwen-Image 2.1 DiT (bf16 / int8 variants), VAE + config, scheduler config, Qwen3-VL-8B text tower, tokenizer |
 | `qwen21-loras` | `qwen21_lora_dir` | Four LoRA adapters |
 | `zimage` | `zimage_dir` | Z-Image Turbo DiT, Qwen3 text encoder, tokenizer / vocab / merges, VAE + config, scheduler config |
+| `zimage-loras` | `zimage_lora_dir` | Z-Image LoRA adapter (NitroFusion2 `nf2-dedistill-lora.safetensors`) |
 | `zimage-nunchaku` | `zimage_nunchaku_dir` | Nunchaku INT4 r32 / r256 checkpoints |
 | `zimage-control` | `zimage_control_dir` | Union 2.1 33-channel ControlNet weight |
 | `preprocess` | `preprocess_dir` | YOLOX-L / DWPose ONNX, depth and contour assets |
@@ -350,9 +352,13 @@ The manifest covers six groups / 32 files:
 URLs follow WanGP's `build_hf_url(repo_id, *parts)` form:
 `https://huggingface.co/<repo>/resolve/main/<path>`, with repos
 `DeepBeepMeep/Qwen_image_2`, `DeepBeepMeep/Ideogram4`,
-`DeepBeepMeep/Z-Image` and `DeepBeepMeep/Wan2.1`. WanGP does not pin a commit,
-so revision follows `main`. Sizes were checked against the Hugging Face API
-(32/32 present, 32/32 size matches).
+`DeepBeepMeep/Z-Image` and `DeepBeepMeep/Wan2.1`. The Z-Image LoRA entry is
+the one file not from WanGP: it comes from `ChenDY/NitroFusion2` (the same
+file name and size 381,553,336 bytes as the local `ComfyUI_Z-Image-V6` pack).
+WanGP does not pin a commit, so revision follows `main`. Sizes were checked
+against the Hugging Face API for the 32 original entries (32/32 present and
+matching); the Z-Image LoRA size is taken from the local file and has not
+been re-checked online from this offline machine.
 
 **Endpoints**
 
@@ -469,7 +475,12 @@ environment variable that would override the new file values) and
 `guidance` and `negative_prompt` are `base` only. The browser form keeps the
 LoRA fields enabled for both tiers and sends them outside the base-only branch;
 changing the adapter or its scale reloads the DiT.
-Z-Image adds `checkpoint` (`bf16`, `nunchaku`, `nunchaku-r<rank>`).
+Z-Image adds `checkpoint` (`bf16`, `nunchaku`, `nunchaku-r<rank>`) and, on
+plain `zimage` text-to-image only, `lora` / `lora_scale` (seventh ABI
+increment). `zimage-control` and `zimage-inpaint` **reject** a LoRA in
+`RequestMapper` (400, never silently dropped). The browser form shows the
+LoRA fields for plain `zimage` only when `/api/health` reports
+`supports_zimage_lora: true`.
 The full validation rules are in [PARAMETERS.md](PARAMETERS.md); invalid
 envelopes fail with `400` **before** any native model loading.
 
@@ -733,6 +744,9 @@ do not close idle connections. `EventSource` reconnects automatically.
   guidance / LoRA / checkpoint fields with automatic enable-disable rules.
   LoRA + LoRA scale stay enabled on **both** `turbo` and `base` (matching the
   library and C ABI); only steps / guidance / negative prompt are base-only.
+  For the Z-Image family the LoRA fields are visible on plain `zimage` only
+  when `/api/health` reports `supports_zimage_lora: true`, and hidden for
+  `zimage-control` / `zimage-inpaint` (adapters are text-to-image only).
 - Live job table with state badge, progress bar, elapsed time, cancel / retry.
 - Output gallery with lazy thumbnails, multi-select, batch delete, "Undo
   delete" (restore), lightbox, and direct link to the original PNG.

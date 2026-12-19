@@ -121,6 +121,15 @@ typedef struct qzi_backend {
      * budgets and applies them to subsequent generations. Always the LAST slot. */
     qzi_status (*set_memory_profile)(void *context, qzi_memory_profile profile,
                                      char *error, size_t error_cap);
+
+    /* Optional, additive in ABI v1: Z-Image LoRA adapters. NULL makes
+     * qzi_generate_zimage_lora() report QZI_ERR_UNSUPPORTED while all seven
+     * older generate paths keep working unchanged. Always the LAST slot. */
+    qzi_status (*generate_zimage_lora)(void *context,
+                                       const qzi_zimage_lora_request *request,
+                                       const qzi_callbacks *callbacks,
+                                       qzi_image *out_image,
+                                       char *error, size_t error_cap);
 } qzi_backend;
 
 /* Filled in by the built-in deterministic reference backend. Exposed so an

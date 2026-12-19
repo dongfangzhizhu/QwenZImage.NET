@@ -40,6 +40,14 @@ static float zpipe_bf16_to_f32(uint16_t value) {
     return result;
 }
 
+static uint16_t zpipe_f32_to_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    /* round to nearest even, matching qzen_zimage_dit.c */
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return (uint16_t)(bits >> 16);
+}
+
 /* Read a plain BF16 tensor [dim0, dim1] (or [dim0]) into F32. */
 static int zpipe_read_bf16_f32(const qzen_weight_store *store, const char *name,
                                uint64_t dim0, uint64_t dim1, float *out,
@@ -394,6 +402,392 @@ int qzen_zpipe_encode_text(qzen_zimage_pipeline *pipe, const char *prompt,
     free(ids); free(mask);
     *cap_feats = features;
     *cap_len = real_len;
+    return 1;
+}
+
+/* --- LoRA adapter application ---------------------------------------------- */
+
+/* Load one LoRA tensor as BF16 regardless of whether the file stores BF16,
+ * F16 or F32. INT8 / unknown dtypes are rejected rather than misread. */
+static uint16_t *zpipe_read_lora_bf16(const qzen_st_header *header,
+                                      const qzen_st_tensor *tensor,
+                                      const char *name, size_t elements,
+                                      char *error, size_t error_size) {
+    uint16_t *data = malloc(elements * sizeof(uint16_t));
+    if (!data) {
+        zpipe_fail(error, error_size, "cannot allocate LoRA tensor %s", name);
+        return NULL;
+    }
+    if (tensor->dtype == QZEN_DTYPE_BF16) {
+        if (!qzen_st_read_data(header, tensor, data,
+                               elements * sizeof(uint16_t), error, error_size)) {
+            free(data);
+            return NULL;
+        }
+        return data;
+    }
+    if (tensor->dtype == QZEN_DTYPE_F16 || tensor->dtype == QZEN_DTYPE_F32) {
+        float *values = NULL;
+        if (!qzen_st_read_f32(header, tensor, NULL, NULL, &values, error,
+                              error_size)) {
+            free(data);
+            return NULL;
+        }
+        for (size_t index = 0; index < elements; index++)
+            data[index] = zpipe_f32_to_bf16(values[index]);
+        free(values);
+        return data;
+    }
+    zpipe_fail(error, error_size, "LoRA tensor %s has unsupported dtype %s",
+               name, qzen_dtype_name(tensor->dtype));
+    free(data);
+    return NULL;
+}
+
+/* Find a matching lora_A/lora_B pair for one logical module name. Tries the
+ * WanGP/ComfyUI/Diffusers names and the common aliases and prefixes. Returns
+ * 1 when both halves were found under the same prefix; writes the matched
+ * prefix so callers can find the companion `.alpha` scalar; sets
+ * *orphan_down when a down tensor exists without its up tensor. */
+static int zpipe_lora_lookup(const qzen_st_header *header, const char *logical,
+                             const qzen_st_tensor **down,
+                             const qzen_st_tensor **up,
+                             char *down_name, size_t down_name_size,
+                             char *up_name, size_t up_name_size,
+                             char *prefix_out, size_t prefix_size,
+                             int *orphan_down) {
+    static const char *const prefixes[] = {
+        "transformer.", "diffusion_model.transformer.", "diffusion_model.", ""
+    };
+    static const char *const down_suffixes[] = {
+        ".lora_A.weight", ".lora.down.weight", ".lora_down.weight"
+    };
+    static const char *const up_suffixes[] = {
+        ".lora_B.weight", ".lora.up.weight", ".lora_up.weight"
+    };
+    for (size_t p = 0; p < sizeof(prefixes) / sizeof(prefixes[0]); p++) {
+        const qzen_st_tensor *found_down = NULL;
+        const qzen_st_tensor *found_up = NULL;
+        char dn[256], un[256];
+        for (size_t s = 0; s < 3 && !found_down; s++) {
+            snprintf(dn, sizeof(dn), "%s%s%s", prefixes[p], logical,
+                     down_suffixes[s]);
+            found_down = qzen_st_find(header, dn);
+        }
+        for (size_t s = 0; s < 3 && !found_up; s++) {
+            snprintf(un, sizeof(un), "%s%s%s", prefixes[p], logical,
+                     up_suffixes[s]);
+            found_up = qzen_st_find(header, un);
+        }
+        if (found_down && found_up) {
+            *down = found_down;
+            *up = found_up;
+            snprintf(down_name, down_name_size, "%s", dn);
+            snprintf(up_name, up_name_size, "%s", un);
+            snprintf(prefix_out, prefix_size, "%s", prefixes[p]);
+            return 1;
+        }
+        if (found_down && !found_up && orphan_down) *orphan_down = 1;
+    }
+    return 0;
+}
+
+/* Read a scalar LoRA tensor (`.alpha`) as F32 without rounding F32 through
+ * BF16. F16 / F32 go through the generic F32 reader, BF16 via the raw path. */
+static int zpipe_read_lora_scalar(const qzen_st_header *header,
+                                  const qzen_st_tensor *tensor,
+                                  const char *name, float *out,
+                                  char *error, size_t error_size) {
+    if (tensor->dtype == QZEN_DTYPE_F32 || tensor->dtype == QZEN_DTYPE_F16) {
+        float *values = NULL;
+        if (!qzen_st_read_f32(header, tensor, NULL, NULL, &values, error,
+                              error_size))
+            return 0;
+        *out = values[0];
+        free(values);
+        return 1;
+    }
+    uint16_t *raw = zpipe_read_lora_bf16(header, tensor, name, 1, error,
+                                         error_size);
+    if (!raw) return 0;
+    *out = zpipe_bf16_to_f32(raw[0]);
+    free(raw);
+    return 1;
+}
+
+/* Effective per-module strength. ComfyUI (comfy/weight_adapter/lora.py) scales
+ * an adapter by `alpha / rank` when a `{module}.alpha` scalar is stored and
+ * by 1.0 otherwise; kohya-ss/sd-scripts writes that scalar as network_alpha.
+ * A `.dora_scale` companion means a DoRA adapter this engine does not apply,
+ * so it is rejected instead of silently dropping the magnitude branch. */
+static int zpipe_lora_strength(const qzen_st_header *header,
+                               const char *prefix, const char *logical,
+                               uint32_t rank, float scale, float *strength,
+                               char *error, size_t error_size) {
+    char name[320];
+    snprintf(name, sizeof(name), "%s%s.dora_scale", prefix, logical);
+    if (qzen_st_find(header, name)) {
+        zpipe_fail(error, error_size,
+                   "LoRA tensor %s is a DoRA adapter, which is not supported",
+                   name);
+        return 0;
+    }
+    *strength = scale;
+    snprintf(name, sizeof(name), "%s%s.alpha", prefix, logical);
+    const qzen_st_tensor *alpha = qzen_st_find(header, name);
+    if (!alpha) return 1;
+    if (alpha->ndim > 1 || (alpha->ndim == 1 && alpha->shape[0] != 1)) {
+        zpipe_fail(error, error_size,
+                   "LoRA alpha tensor %s must be a scalar", name);
+        return 0;
+    }
+    float value = 0.0f;
+    if (!zpipe_read_lora_scalar(header, alpha, name, &value, error, error_size))
+        return 0;
+    if (!isfinite(value) || value <= 0.0f) {
+        zpipe_fail(error, error_size,
+                   "LoRA alpha tensor %s must be finite and positive", name);
+        return 0;
+    }
+    *strength = scale * value / (float)rank;
+    return 1;
+}
+
+/* Apply one matched adapter pair to `linear`. Returns 1 on success (including
+ * "no matching keys"), 0 on a shape/dtype/merge error. */
+static int zpipe_apply_pair_lora(qzen_zimage_linear *linear,
+                                 const qzen_st_header *header,
+                                 const char *logical, float scale,
+                                 uint32_t *pairs, uint32_t *merged,
+                                 int *orphan_down, int *changed,
+                                 char *error, size_t error_size) {
+    const qzen_st_tensor *down = NULL, *up = NULL;
+    char down_name[256], up_name[256], prefix[64];
+    if (!zpipe_lora_lookup(header, logical, &down, &up, down_name,
+                           sizeof(down_name), up_name, sizeof(up_name),
+                           prefix, sizeof(prefix), orphan_down))
+        return 1;
+    (*pairs)++;
+    const uint32_t in = linear->in;
+    const uint32_t out = linear->out;
+    if (down->ndim != 2 || up->ndim != 2 || down->shape[0] == 0 ||
+        down->shape[1] != in || up->shape[0] != out ||
+        up->shape[1] != down->shape[0]) {
+        zpipe_fail(error, error_size,
+                   "LoRA %s [%llu, %llu] / %s [%llu, %llu] does not match "
+                   "the Z-Image layer [%u, %u]",
+                   down_name,
+                   (unsigned long long)(down->ndim > 0 ? down->shape[0] : 0),
+                   (unsigned long long)(down->ndim > 1 ? down->shape[1] : 0),
+                   up_name,
+                   (unsigned long long)(up->ndim > 0 ? up->shape[0] : 0),
+                   (unsigned long long)(up->ndim > 1 ? up->shape[1] : 0),
+                   out, in);
+        return 0;
+    }
+    const uint32_t rank = (uint32_t)down->shape[0];
+    float strength = scale;
+    if (!zpipe_lora_strength(header, prefix, logical, rank, scale, &strength,
+                             error, error_size))
+        return 0;
+    const size_t down_count = (size_t)rank * in;
+    const size_t up_count = (size_t)out * rank;
+    uint16_t *down_data = zpipe_read_lora_bf16(header, down, down_name,
+                                               down_count, error, error_size);
+    if (!down_data) return 0;
+    uint16_t *up_data = zpipe_read_lora_bf16(header, up, up_name, up_count,
+                                             error, error_size);
+    if (!up_data) {
+        free(down_data);
+        return 0;
+    }
+    int ok = qzen_zimage_linear_apply_lora(linear, down_data, up_data, rank,
+                                           strength, error, error_size);
+    free(down_data);
+    free(up_data);
+    if (!ok) return 0;
+    (*merged)++;
+    *changed = 1;
+    return 1;
+}
+
+/* Apply the adapter for one module that may be spelled under several names
+ * (Diffusers vs ComfyUI). Only the first matching alias is applied so a file
+ * that duplicates keys under two names cannot merge the same adapter twice. */
+static int zpipe_apply_named_lora(qzen_zimage_linear *linear,
+                                  const char *const *names, size_t name_count,
+                                  const qzen_st_header *header, float scale,
+                                  uint32_t *pairs, uint32_t *merged,
+                                  int *orphan_down, int *changed,
+                                  char *error, size_t error_size) {
+    for (size_t index = 0; index < name_count; index++) {
+        uint32_t before = *merged;
+        if (!zpipe_apply_pair_lora(linear, header, names[index], scale, pairs,
+                                   merged, orphan_down, changed, error,
+                                   error_size))
+            return 0;
+        if (*merged != before) return 1;
+    }
+    return 1;
+}
+
+/* Apply the adapter for every module of one block. Sets *changed when at
+ * least one module was merged. `pairs` counts complete matched pairs and
+ * `merged` successful merges. */
+static int zpipe_apply_block_lora(qzen_zimage_block *block,
+                                  const qzen_st_header *header,
+                                  const char *section, uint32_t index,
+                                  float scale, uint32_t *pairs,
+                                  uint32_t *merged, int *orphan_down,
+                                  int *changed, char *error,
+                                  size_t error_size) {
+    static const struct {
+        const char *module;
+        const char *linear;
+        int needs_modulation;
+    } modules[] = {
+        {"attention.to_q", "to_q", 0},
+        {"attention.to_k", "to_k", 0},
+        {"attention.to_v", "to_v", 0},
+        {"attention.to_out.0", "to_out", 0},
+        {"feed_forward.w1", "w1", 0},
+        {"feed_forward.w2", "w2", 0},
+        {"feed_forward.w3", "w3", 0},
+        {"adaLN_modulation.0", "adaln", 1},
+    };
+    const int modulated = qzen_zimage_block_modulated(block);
+    for (size_t m = 0; m < sizeof(modules) / sizeof(modules[0]); m++) {
+        if (modules[m].needs_modulation && !modulated) continue;
+        char logical[160];
+        snprintf(logical, sizeof(logical), "%s.%u.%s", section, index,
+                 modules[m].module);
+        qzen_zimage_linear *linear = (qzen_zimage_linear *)(uintptr_t)
+            qzen_zimage_block_linear(block, modules[m].linear);
+        if (!linear) {
+            /* Only reached once a matching pair was found; report through the
+             * shared helper so unmatched modules cost nothing. */
+            const qzen_st_tensor *probe_down = NULL, *probe_up = NULL;
+            char dn[256], un[256], pf[64];
+            if (!zpipe_lora_lookup(header, logical, &probe_down, &probe_up,
+                                   dn, sizeof(dn), un, sizeof(un), pf,
+                                   sizeof(pf), orphan_down))
+                continue;
+            zpipe_fail(error, error_size, "LoRA target module %s is unknown",
+                       modules[m].linear);
+            return 0;
+        }
+        const char *names[1] = {logical};
+        if (!zpipe_apply_named_lora(linear, names, 1, header, scale, pairs,
+                                    merged, orphan_down, changed, error,
+                                    error_size))
+            return 0;
+    }
+    return 1;
+}
+
+int qzen_zpipe_apply_lora(qzen_zimage_pipeline *pipe, const char *lora_path,
+                          float scale, char *error, size_t error_size) {
+    if (!pipe || !lora_path || !*lora_path) {
+        zpipe_fail(error, error_size, "Z-Image LoRA path is required");
+        return 0;
+    }
+    if (!(scale >= 0.05f && scale <= 4.0f)) {
+        zpipe_fail(error, error_size,
+                   "Z-Image LoRA scale must be finite and in 0.05..4");
+        return 0;
+    }
+    qzen_st_header header;
+    memset(&header, 0, sizeof(header));
+    if (!qzen_st_read_header(lora_path, &header, error, error_size)) return 0;
+
+    uint32_t pairs = 0, merged = 0;
+    int orphan_down = 0;
+    int ok = 1;
+    for (int group = 0; ok && group < 3; group++) {
+        const char *section = group == 0 ? "layers"
+                            : group == 1 ? "noise_refiner" : "context_refiner";
+        uint32_t count = group == 0 ? 30u : 2u;
+        for (uint32_t index = 0; ok && index < count; index++) {
+            qzen_zimage_block *block = group == 0 ? pipe->layers[index]
+                                      : group == 1 ? pipe->noise_refiner[index]
+                                                   : pipe->context_refiner[index];
+            if (!block) continue;
+            int changed = 0;
+            ok = zpipe_apply_block_lora(block, &header, section, index, scale,
+                                        &pairs, &merged, &orphan_down,
+                                        &changed, error, error_size);
+            if (ok && changed && pipe->gpu)
+                ok = qzen_zimage_block_upload(block, pipe->gpu, error,
+                                              error_size);
+        }
+    }
+
+    /* Non-block projections (ComfyUI / Diffusers naming). Their modules are
+     * loaded as plain BF16 Linears, so merging is a host-side weight update
+     * and only the touched devices copies need re-uploading. */
+    if (ok) {
+        int t_embedder_changed = 0, x_embedder_changed = 0, cap_changed = 0;
+        int final_changed = 0;
+        const char *const fc1_names[] = {"t_embedder.mlp.0"};
+        const char *const fc2_names[] = {"t_embedder.mlp.2"};
+        const char *const x_names[] = {"x_embedder", "all_x_embedder.2-1"};
+        const char *const cap_names[] = {"cap_embedder.1"};
+        const char *const final_names[] = {"final_layer.linear",
+                                           "all_final_layer.2-1.linear"};
+        const char *const final_adaln_names[] = {
+            "final_layer.adaLN_modulation.1",
+            "all_final_layer.2-1.adaLN_modulation.1"
+        };
+        ok = zpipe_apply_named_lora(&pipe->t_embedder.fc1, fc1_names, 1,
+                                    &header, scale, &pairs, &merged,
+                                    &orphan_down, &t_embedder_changed, error,
+                                    error_size) &&
+             zpipe_apply_named_lora(&pipe->t_embedder.fc2, fc2_names, 1,
+                                    &header, scale, &pairs, &merged,
+                                    &orphan_down, &t_embedder_changed, error,
+                                    error_size) &&
+             zpipe_apply_named_lora(&pipe->x_embedder, x_names, 2, &header,
+                                    scale, &pairs, &merged, &orphan_down,
+                                    &x_embedder_changed, error, error_size) &&
+             zpipe_apply_named_lora(&pipe->cap_linear, cap_names, 1, &header,
+                                    scale, &pairs, &merged, &orphan_down,
+                                    &cap_changed, error, error_size) &&
+             zpipe_apply_named_lora(&pipe->final_layer.out_proj, final_names,
+                                    2, &header, scale, &pairs, &merged,
+                                    &orphan_down, &final_changed, error,
+                                    error_size) &&
+             zpipe_apply_named_lora(&pipe->final_layer.adaLN, final_adaln_names,
+                                    2, &header, scale, &pairs, &merged,
+                                    &orphan_down, &final_changed, error,
+                                    error_size);
+        if (ok && pipe->gpu) {
+            if (t_embedder_changed)
+                ok = qzen_zimage_t_embedder_upload(&pipe->t_embedder, pipe->gpu,
+                                                   error, error_size);
+            if (ok && x_embedder_changed)
+                ok = qzen_zimage_linear_upload(&pipe->x_embedder, pipe->gpu,
+                                               error, error_size);
+            if (ok && cap_changed)
+                ok = qzen_zimage_linear_upload(&pipe->cap_linear, pipe->gpu,
+                                               error, error_size);
+            if (ok && final_changed)
+                ok = qzen_zimage_final_layer_upload(&pipe->final_layer,
+                                                    pipe->gpu, error,
+                                                    error_size);
+        }
+    }
+    qzen_st_free_header(&header);
+    if (!ok) return 0;
+    if (merged == 0) {
+        zpipe_fail(error, error_size,
+                   "the LoRA adapter has no matching Z-Image DiT projections "
+                   "(%u candidate pairs found%s)",
+                   pairs, orphan_down ? "; a lora_A tensor has no lora_B" : "");
+        return 0;
+    }
+    fprintf(stderr,
+            "QwenZImageNative zimage: applied LoRA %s (%u projections, scale %.3g)\n",
+            lora_path, merged, (double)scale);
     return 1;
 }
 
@@ -1087,13 +1481,6 @@ fail:
 }
 
 /* --- GPU path ----------------------------------------------------------------- */
-
-static uint16_t zpipe_f32_to_bf16(float value) {
-    uint32_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    bits += 0x7fffu + ((bits >> 16) & 1u);
-    return (uint16_t)(bits >> 16);
-}
 
 static int zpipe_dit_forward_gpu(const qzen_zimage_pipeline *pipe,
                                  const zpipe_prep *prep,

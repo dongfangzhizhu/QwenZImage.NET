@@ -153,6 +153,11 @@ static void zimg_linear_reset(qzen_zimage_linear *linear) {
     linear->gpu_smooth = NULL;
     linear->gpu_up = NULL;
     linear->gpu_down = NULL;
+    linear->lora_down = NULL;
+    linear->lora_up = NULL;
+    linear->lora_rank = 0;
+    linear->gpu_lora_down = NULL;
+    linear->gpu_lora_up = NULL;
 }
 
 int qzen_zimage_linear_load(const qzen_weight_store *store, const char *name,
@@ -232,6 +237,15 @@ void qzen_zimage_linear_free(qzen_zimage_linear *linear) {
     linear->gpu_smooth = NULL;
     linear->gpu_up = NULL;
     linear->gpu_down = NULL;
+    if (linear->gpu_lora_down) qzen_gpu_tensor_free(linear->gpu_lora_down);
+    if (linear->gpu_lora_up) qzen_gpu_tensor_free(linear->gpu_lora_up);
+    linear->gpu_lora_down = NULL;
+    linear->gpu_lora_up = NULL;
+    free(linear->lora_down);
+    free(linear->lora_up);
+    linear->lora_down = NULL;
+    linear->lora_up = NULL;
+    linear->lora_rank = 0;
     qzen_nunchaku_packed_free(&linear->packed);
     linear->has_packed = 0;
     free(linear->weight_f32);
@@ -412,6 +426,52 @@ static int zimg_linear_add_lowrank(const qzen_nunchaku_packed *packed,
     return 1;
 }
 
+/* output += lora_up @ (lora_down @ input), the packed-layer LoRA branch.
+ * Same shape as zimg_linear_add_lowrank above, but the adapter comes from
+ * linear->lora_down / lora_up (host BF16) instead of the SVDQuant pack. */
+static int zimg_linear_add_lora_branch(const qzen_zimage_linear *linear,
+                                       const float *input, uint32_t rows,
+                                       float *output) {
+    const uint32_t in = linear->in;
+    const uint32_t out = linear->out;
+    const uint32_t rank = linear->lora_rank;
+    if (!rank) return 1;
+    if (!linear->lora_down || !linear->lora_up) return 0;
+    float *mixed_all = malloc((size_t)rows * rank * sizeof(float));
+    if (!mixed_all) {
+        fprintf(stderr,
+                "QwenZImageNative zimage: cannot allocate %zu bytes for the LoRA branch\n",
+                (size_t)rows * rank * sizeof(float));
+        return 0;
+    }
+    int64_t row64;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (row64 = 0; row64 < (int64_t)rows; row64++) {
+        uint32_t row = (uint32_t)row64;
+        const float *x = input + (size_t)row * in;
+        float *y = output + (size_t)row * out;
+        float *mixed = mixed_all + (size_t)row * rank;
+        for (uint32_t r = 0; r < rank; r++) {
+            const uint16_t *down = linear->lora_down + (size_t)r * in;
+            float sum = 0.0f;
+            for (uint32_t c = 0; c < in; c++)
+                sum += x[c] * zimg_bf16_to_f32(down[c]);
+            mixed[r] = sum;
+        }
+        for (uint32_t o = 0; o < out; o++) {
+            const uint16_t *up = linear->lora_up + (size_t)o * rank;
+            float sum = 0.0f;
+            for (uint32_t r = 0; r < rank; r++)
+                sum += zimg_bf16_to_f32(up[r]) * mixed[r];
+            y[o] += sum;
+        }
+    }
+    free(mixed_all);
+    return 1;
+}
+
 /* out[rows, out_dim] = input[rows, in_dim] @ weight[in, out]^T + bias.
  * Weight rows are contiguous in the input dimension, so the inner loop walks
  * the input vector and the weight row together.
@@ -462,6 +522,9 @@ int qzen_zimage_linear_forward(const qzen_zimage_linear *linear,
         }
     }
     if (packed && !zimg_linear_add_lowrank(&linear->packed, input, rows, output))
+        return 0;
+    if (linear->lora_rank &&
+        !zimg_linear_add_lora_branch(linear, input, rows, output))
         return 0;
     return 1;
 }
@@ -1585,6 +1648,72 @@ done:
     return ok;
 }
 
+/* Upload the additive LoRA branch of a packed layer.  lora_down is [rank, in]
+ * and has no row order to permute; lora_up is [out, rank] and follows the
+ * same Q/K row permutation as the packed proj_up, so for to_q / to_k the
+ * adapter's output rows land in the permuted order the RoPE kernels expect. */
+static int zimg_upload_lora(qzen_zimage_linear *linear, qzen_zimage_gpu *zgu,
+                            int rope_permute, char *error,
+                            size_t error_size) {
+    const uint32_t in = linear->in;
+    const uint32_t out = linear->out;
+    const uint32_t rank = linear->lora_rank;
+    uint16_t *staged = NULL;
+    qzen_gpu_tensor *up_device = NULL;
+    qzen_gpu_tensor *down_device = NULL;
+    if (!linear->lora_down || !linear->lora_up) {
+        zimg_fail(error, error_size, "Z-Image LoRA tensors are missing");
+        return 0;
+    }
+    if (rope_permute) {
+        const uint32_t head_dim = zgu->config.head_dim;
+        const uint32_t half = head_dim / 2u;
+        if (!head_dim || out % head_dim) {
+            zimg_fail(error, error_size,
+                      "cannot permute a %u-row Z-Image LoRA adapter by %u",
+                      out, head_dim);
+            return 0;
+        }
+        staged = malloc((size_t)out * rank * 2);
+        if (!staged) {
+            zimg_fail(error, error_size, "cannot stage the permuted LoRA adapter");
+            return 0;
+        }
+        const uint32_t heads = out / head_dim;
+        for (uint32_t head = 0; head < heads; head++) {
+            for (uint32_t d = 0; d < head_dim; d++) {
+                const uint32_t source_d = d < half ? 2u * d
+                                                   : 2u * (d - half) + 1u;
+                memcpy(staged + ((size_t)head * head_dim + d) * rank,
+                       linear->lora_up +
+                           ((size_t)head * head_dim + source_d) * rank,
+                       (size_t)rank * 2);
+            }
+        }
+        up_device = qzen_gpu_tensor_from_bf16(zgu->gpu, staged,
+                                              (size_t)out * rank);
+        free(staged);
+    } else {
+        up_device = qzen_gpu_tensor_from_bf16(zgu->gpu, linear->lora_up,
+                                              (size_t)out * rank);
+    }
+    down_device = qzen_gpu_tensor_from_bf16(zgu->gpu, linear->lora_down,
+                                            (size_t)rank * in);
+    if (!up_device || !down_device) {
+        if (up_device) qzen_gpu_tensor_free(up_device);
+        if (down_device) qzen_gpu_tensor_free(down_device);
+        zimg_fail(error, error_size,
+                  "cannot upload Z-Image LoRA adapter: %s",
+                  qzen_gpu_error(zgu->gpu));
+        return 0;
+    }
+    if (linear->gpu_lora_up) qzen_gpu_tensor_free(linear->gpu_lora_up);
+    if (linear->gpu_lora_down) qzen_gpu_tensor_free(linear->gpu_lora_down);
+    linear->gpu_lora_up = up_device;
+    linear->gpu_lora_down = down_device;
+    return 1;
+}
+
 /* Upload a BF16 linear, optionally permuting the output rows of every
  * head_dim-sized group (even dimensions first) so the stock half-split RoPE
  * kernel reproduces Z-Image's interleaved (2i, 2i+1) pairing. */
@@ -1656,6 +1785,105 @@ static int zimg_upload_linear(qzen_zimage_linear *linear, qzen_zimage_gpu *zgu,
             return 0;
         }
     }
+    if (linear->lora_rank)
+        return zimg_upload_lora(linear, zgu, rope_permute, error, error_size);
+    return 1;
+}
+
+/* Apply a LoRA adapter to one Linear.  Non-packed (BF16 / Quanto) layers merge
+ * it into the host BF16 weight row by row; packed (Nunchaku) layers attach an
+ * additive low-rank branch instead.  The math is the usual
+ *   W' = W + strength * up @ down,  down [rank, in], up [out, rank]
+ * evaluated in F32 before rounding back to BF16. */
+int qzen_zimage_linear_apply_lora(qzen_zimage_linear *linear,
+                                  const uint16_t *down, const uint16_t *up,
+                                  uint32_t rank, float strength,
+                                  char *error, size_t error_size) {
+    if (!linear || !down || !up || !rank) {
+        zimg_fail(error, error_size, "invalid Z-Image LoRA tensor arguments");
+        return 0;
+    }
+    const uint32_t in = linear->in;
+    const uint32_t out = linear->out;
+    if (linear->has_packed) {
+        /* Keep the pack untouched: the adapter rides along as two GEMMs. */
+        uint16_t *down_copy = malloc((size_t)rank * in * sizeof(uint16_t));
+        uint16_t *up_copy = malloc((size_t)out * rank * sizeof(uint16_t));
+        if (!down_copy || !up_copy) {
+            free(down_copy);
+            free(up_copy);
+            zimg_fail(error, error_size,
+                      "cannot allocate Z-Image LoRA adapter (%u x %u x %u)",
+                      out, in, rank);
+            return 0;
+        }
+        memcpy(down_copy, down, (size_t)rank * in * sizeof(uint16_t));
+        size_t total = (size_t)out * rank;
+        for (size_t index = 0; index < total; index++)
+            up_copy[index] = zimg_f32_to_bf16(zimg_bf16_to_f32(up[index]) *
+                                              strength);
+        if (linear->gpu_lora_down) qzen_gpu_tensor_free(linear->gpu_lora_down);
+        if (linear->gpu_lora_up) qzen_gpu_tensor_free(linear->gpu_lora_up);
+        linear->gpu_lora_down = NULL;
+        linear->gpu_lora_up = NULL;
+        free(linear->lora_down);
+        free(linear->lora_up);
+        linear->lora_down = down_copy;
+        linear->lora_up = up_copy;
+        linear->lora_rank = rank;
+        return 1;
+    }
+    if (!linear->weight) {
+        zimg_fail(error, error_size,
+                  "Z-Image linear has no host weight to merge a LoRA into");
+        return 0;
+    }
+    /* Pre-widen the adapter's down matrix once: it is re-read for every output
+     * row and rank * in * 4 bytes stays small (64 x 10240 = 2.6 MB at most). */
+    float *down_f32 = malloc((size_t)rank * in * sizeof(float));
+    if (!down_f32) {
+        zimg_fail(error, error_size, "cannot allocate Z-Image LoRA merge buffer");
+        return 0;
+    }
+    for (size_t index = 0; index < (size_t)rank * in; index++)
+        down_f32[index] = zimg_bf16_to_f32(down[index]);
+    int failed = 0;
+    int64_t row64;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (row64 = 0; row64 < (int64_t)out; row64++) {
+        if (failed) continue;
+        uint32_t o = (uint32_t)row64;
+        float *delta = malloc((size_t)in * sizeof(float));
+        if (!delta) {
+#ifdef _OPENMP
+#pragma omp critical
+#endif
+            failed = 1;
+            continue;
+        }
+        for (uint32_t c = 0; c < in; c++) delta[c] = 0.0f;
+        const uint16_t *up_row = up + (size_t)o * rank;
+        for (uint32_t r = 0; r < rank; r++) {
+            float u = zimg_bf16_to_f32(up_row[r]);
+            const float *down_row = down_f32 + (size_t)r * in;
+            for (uint32_t c = 0; c < in; c++) delta[c] += u * down_row[c];
+        }
+        uint16_t *w = linear->weight + (size_t)o * in;
+        for (uint32_t c = 0; c < in; c++) {
+            float merged = zimg_bf16_to_f32(w[c]) + strength * delta[c];
+            w[c] = zimg_f32_to_bf16(merged);
+        }
+        free(delta);
+    }
+    free(down_f32);
+    if (failed) {
+        zimg_fail(error, error_size, "cannot allocate Z-Image LoRA merge buffer");
+        return 0;
+    }
+    free(linear->weight_f32);
+    linear->weight_f32 = NULL;
     return 1;
 }
 
@@ -1688,20 +1916,38 @@ static int zimg_linear_gpu(qzen_zimage_gpu *zgu, qzen_gpu_tensor *output,
     if (!qzen_gpu_linear_bf16(zgu->gpu, output, input, zgu->dequant,
                             linear->gpu_bias, rows, linear->in, linear->out))
         return 0;
-    const uint32_t rank = linear->packed.rank;
-    if (!rank) return 1;
-    const size_t lora_count = (size_t)rows * rank;
+    uint32_t scratch_rank = linear->packed.rank;
+    if (linear->lora_rank > scratch_rank) scratch_rank = linear->lora_rank;
+    if (!scratch_rank) return 1;
+    const size_t lora_count = (size_t)rows * scratch_rank;
     if (zgu->lora_elements < lora_count) {
         if (zgu->lora) qzen_gpu_tensor_free(zgu->lora);
         zgu->lora = qzen_gpu_tensor_new_bf16(zgu->gpu, lora_count);
         zgu->lora_elements = zgu->lora ? lora_count : 0;
         if (!zgu->lora) return 0;
     }
-    /* (x @ down^T) is [rows, rank]; (@ up^T) accumulates into the output. */
-    return qzen_gpu_linear_bf16(zgu->gpu, zgu->lora, input, linear->gpu_down,
-                              NULL, rows, linear->in, rank) &&
-           qzen_gpu_linear_bf16_accum(zgu->gpu, output, zgu->lora,
-                                    linear->gpu_up, rows, rank, linear->out);
+    if (linear->packed.rank) {
+        /* (x @ down^T) is [rows, rank]; (@ up^T) accumulates into the output. */
+        if (!qzen_gpu_linear_bf16(zgu->gpu, zgu->lora, input,
+                                  linear->gpu_down, NULL, rows, linear->in,
+                                  linear->packed.rank) ||
+            !qzen_gpu_linear_bf16_accum(zgu->gpu, output, zgu->lora,
+                                        linear->gpu_up, rows,
+                                        linear->packed.rank, linear->out))
+            return 0;
+    }
+    if (linear->lora_rank) {
+        /* Z-Image LoRA adapter riding on a packed (Nunchaku) layer. */
+        if (!linear->gpu_lora_down || !linear->gpu_lora_up) return 0;
+        if (!qzen_gpu_linear_bf16(zgu->gpu, zgu->lora, input,
+                                  linear->gpu_lora_down, NULL, rows,
+                                  linear->in, linear->lora_rank) ||
+            !qzen_gpu_linear_bf16_accum(zgu->gpu, output, zgu->lora,
+                                        linear->gpu_lora_up, rows,
+                                        linear->lora_rank, linear->out))
+            return 0;
+    }
+    return 1;
 }
 
 /* Upload a per-head-dim norm weight with the same row permutation. */

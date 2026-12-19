@@ -309,7 +309,7 @@ public sealed class PresetDto
             ZImageOptions z => new PresetDto
             {
                 Label = preset.Label, Model = "zimage", Width = z.Width, Height = z.Height,
-                Checkpoint = z.Checkpoint
+                Lora = z.Lora, LoraScale = z.LoraScale, Checkpoint = z.Checkpoint
             },
             _ => throw new ArgumentOutOfRangeException(nameof(preset))
         };

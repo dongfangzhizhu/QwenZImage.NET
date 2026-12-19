@@ -123,11 +123,12 @@
     </div>
 
     <!-- LoRA is a Qwen21 feature on BOTH tiers (the library and C ABI allow
-         it on turbo as well), so only steps/guidance/negative-prompt are
-         base-only. Changing the adapter or scale reloads the DiT. -->
-    <div class="grid-2" data-only="qwen21">
+         it on turbo as well), and Z-Image text-to-image supports adapters
+         through the seventh ABI increment (ControlNet / inpaint reject them).
+         Changing the adapter or scale reloads the DiT. -->
+    <div class="grid-2" data-only="lora">
       <div class="field">
-        <label for="lora">LoRA <span class="hint" data-i18n="bare file name · turbo &amp; base">bare file name · turbo &amp; base</span></label>
+        <label for="lora">LoRA <span class="hint" data-i18n="bare file name · adapter directory">bare file name · adapter directory</span></label>
         <input id="lora" type="text" placeholder="dmd2.safetensors">
       </div>
       <div class="field">

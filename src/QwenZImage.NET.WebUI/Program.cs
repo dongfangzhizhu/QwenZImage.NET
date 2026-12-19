@@ -102,6 +102,9 @@ app.MapGet("/api/health", (WebUiRuntime rt) =>
     bool lowVram = false;
     try { lowVram = rt.Engine?.SupportsLowVram == true; }
     catch (Exception ex) { app.Logger.LogDebug(ex, "Could not probe low-VRAM capability"); }
+    bool zimageLora = false;
+    try { zimageLora = rt.Engine?.SupportsZImageLora == true; }
+    catch (Exception ex) { app.Logger.LogDebug(ex, "Could not probe Z-Image LoRA capability"); }
 
     if (ok)
     {
@@ -150,6 +153,7 @@ app.MapGet("/api/health", (WebUiRuntime rt) =>
         supports_inpaint = inpaint,
         supports_identity_reference = identityReference,
         supports_low_vram = lowVram,
+        supports_zimage_lora = zimageLora,
         preprocessing = rt.Preprocessor.Describe(),
         uptime_s = (DateTimeOffset.UtcNow - rt.StartedAt).TotalSeconds,
         engine
@@ -403,7 +407,8 @@ app.MapPost("/api/jobs", async (HttpContext context, WebUiRuntime rt) =>
             rt.Engine?.SupportsControlNet == true,
             rt.Engine?.SupportsAdvancedEditing == true,
             rt.Engine?.SupportsInpaint == true,
-            rt.Engine?.SupportsIdentityReference == true);
+            rt.Engine?.SupportsIdentityReference == true,
+            rt.Engine?.SupportsZImageLora == true);
         if (capabilityError is not null) return BadRequest(capabilityError);
         job = rt.Queue.Submit(options);
     }

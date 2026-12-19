@@ -52,6 +52,9 @@ public sealed record QziConfig
     /// <summary>Environment variable carrying the Z-Image ControlNet Union weights directory to the native backend.</summary>
     public const string ZImageControlDirectoryVariable = "QZI_ZIMAGE_CONTROL_DIR";
 
+    /// <summary>Environment variable carrying the Z-Image LoRA directory to the native backend.</summary>
+    public const string ZImageLoraDirectoryVariable = "QZI_ZIMAGE_LORA_DIR";
+
     /// <summary>Environment variable overriding <c>text_cache_dir</c>.</summary>
     public const string ModelCacheVariable = "QZI_MODEL_CACHE";
 
@@ -90,7 +93,7 @@ public sealed record QziConfig
     private static readonly HashSet<string> KnownKeys = new(StringComparer.Ordinal)
     {
         "qwen21_dir", "zimage_dir", "zimage_nunchaku_dir", "zimage_control_dir",
-        "qwen21_lora_dir", "text_cache_dir", "device_id", "thread_count", "native_library",
+        "qwen21_lora_dir", "zimage_lora_dir", "text_cache_dir", "device_id", "thread_count", "native_library",
         "preprocess_dir", "memory_profile",
         // Per-component Z-Image overrides (file or directory, any supported format).
         "zimage_dit_dir", "zimage_vae_dir", "zimage_text_dir", "zimage_tokenizer_path"
@@ -127,6 +130,9 @@ public sealed record QziConfig
 
     /// <summary>Directory holding Qwen-Image 2.1 LoRA adapters (bare file names).</summary>
     public string? Qwen21LoraDirectory { get; init; }
+
+    /// <summary>Directory holding Z-Image LoRA adapters (bare file names).</summary>
+    public string? ZImageLoraDirectory { get; init; }
 
     /// <summary>Text-embedding cache directory.</summary>
     public string? TextCacheDirectory { get; init; }
@@ -201,6 +207,7 @@ public sealed record QziConfig
             ZImageTextDirectory = Expand(Str(values, "zimage_text_dir", path)),
             ZImageTokenizerPath = Expand(Str(values, "zimage_tokenizer_path", path)),
             Qwen21LoraDirectory = Expand(Str(values, "qwen21_lora_dir", path)),
+            ZImageLoraDirectory = Expand(Str(values, "zimage_lora_dir", path)),
             TextCacheDirectory = Expand(Str(values, "text_cache_dir", path)),
             NativeLibraryPath = Expand(Str(values, "native_library", path)),
             PreprocessDirectory = Expand(Str(values, "preprocess_dir", path)),
@@ -250,6 +257,7 @@ public sealed record QziConfig
         ZImageDirectory = ZImageDirectory,
         CacheDirectory = TextCacheDirectory,
         Qwen21LoraDirectory = Qwen21LoraDirectory,
+        ZImageLoraDirectory = ZImageLoraDirectory,
         ZImageNunchakuDirectory = ZImageNunchakuDirectory,
         ZImageControlDirectory = ZImageControlDirectory,
         ZImageDitDirectory = ZImageDitDirectory,
@@ -283,6 +291,7 @@ public sealed record QziConfig
             "zimage_text_dir" => this with { ZImageTextDirectory = expanded },
             "zimage_tokenizer_path" => this with { ZImageTokenizerPath = expanded },
             "qwen21_lora_dir" => this with { Qwen21LoraDirectory = expanded },
+            "zimage_lora_dir" => this with { ZImageLoraDirectory = expanded },
             "text_cache_dir" => this with { TextCacheDirectory = expanded },
             "native_library" => this with { NativeLibraryPath = expanded },
             "preprocess_dir" => this with { PreprocessDirectory = expanded },
@@ -357,6 +366,7 @@ public sealed record QziConfig
         result = Env(result, ZImageTextDirectoryVariable, c => c with { ZImageTextDirectory = Expand(Environment.GetEnvironmentVariable(ZImageTextDirectoryVariable)) });
         result = Env(result, ZImageTokenizerPathVariable, c => c with { ZImageTokenizerPath = Expand(Environment.GetEnvironmentVariable(ZImageTokenizerPathVariable)) });
         result = Env(result, LoraDirectoryVariable, c => c with { Qwen21LoraDirectory = Expand(Environment.GetEnvironmentVariable(LoraDirectoryVariable)) });
+        result = Env(result, ZImageLoraDirectoryVariable, c => c with { ZImageLoraDirectory = Expand(Environment.GetEnvironmentVariable(ZImageLoraDirectoryVariable)) });
         result = Env(result, ModelCacheVariable, c => c with { TextCacheDirectory = Expand(Environment.GetEnvironmentVariable(ModelCacheVariable)) });
         result = Env(result, NativeLibraryVariable, c => c with { NativeLibraryPath = Expand(Environment.GetEnvironmentVariable(NativeLibraryVariable)) });
         result = Env(result, PreprocessDirectoryVariable, c => c with { PreprocessDirectory = Expand(Environment.GetEnvironmentVariable(PreprocessDirectoryVariable)) });

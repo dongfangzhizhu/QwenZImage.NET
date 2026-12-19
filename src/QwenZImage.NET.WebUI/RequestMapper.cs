@@ -335,7 +335,9 @@ public static class RequestMapper
             Width = request.Width,
             Height = request.Height,
             Seed = request.Seed,
-            Checkpoint = NullIfBlank(request.Checkpoint) ?? "bf16"
+            Checkpoint = NullIfBlank(request.Checkpoint) ?? "bf16",
+            Lora = NullIfBlank(request.Lora),
+            LoraScale = request.LoraScale
         };
 
     /// <summary>
@@ -372,6 +374,11 @@ public static class RequestMapper
             Height = common.Height,
             Seed = common.Seed,
             Checkpoint = common.Checkpoint,
+            // Pinning LoRA fields lets the validator reject them with the
+            // actionable "plain text-to-image only" message instead of
+            // silently dropping the requested adapter.
+            Lora = common.Lora,
+            LoraScale = common.LoraScale,
             ControlImage = raster,
             ControlType = type,
             // null (or an explicit 0) is the ABI sentinel for the engine
@@ -415,6 +422,9 @@ public static class RequestMapper
             Height = common.Height,
             Seed = common.Seed,
             Checkpoint = common.Checkpoint,
+            // Same as MapZImageControl: rejected by the validator, not dropped.
+            Lora = common.Lora,
+            LoraScale = common.LoraScale,
             ControlImage = control,
             ControlType = type,
             ControlScale = request.ControlScale ?? 0.0f,

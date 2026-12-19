@@ -22,6 +22,8 @@ internal static unsafe class AbiGuard
     private static int _identityRefState;
     // 0 = not probed, 1 = no low-VRAM profile, 2 = low-VRAM profile verified.
     private static int _lowVramState;
+    // 0 = not probed, 1 = no Z-Image LoRA, 2 = Z-Image LoRA verified.
+    private static int _zImageLoraState;
 
     internal static void Verify()
     {
@@ -284,6 +286,44 @@ internal static unsafe class AbiGuard
 
         nuint nativeSize = ((delegate* unmanaged<nuint>)layout)();
         Check("qzi_memory_plan", nativeSize, sizeof(QziMemoryPlan));
+        return true;
+    }
+
+    /// <summary>
+    /// True when the loaded library implements the seventh additive ABI v1
+    /// increment: Z-Image LoRA adapters on plain text-to-image requests. The
+    /// request embeds the ordinary zimage request, so no other optional feature
+    /// is a prerequisite. Export discovery of the feature query, the layout and
+    /// the generate symbol plus a sizeof check is the only safe probe; a v1
+    /// library predating it has none of them.
+    /// </summary>
+    internal static bool ZImageLoraSupported
+    {
+        get
+        {
+            int state = Volatile.Read(ref _zImageLoraState);
+            if (state != 0) return state == 2;
+            Verify();
+            bool supported = ProbeZImageLoraFeatures();
+            Volatile.Write(ref _zImageLoraState, supported ? 2 : 1);
+            return supported;
+        }
+    }
+
+    private static bool ProbeZImageLoraFeatures()
+    {
+        IntPtr handle = NativeLibraryLoader.Handle;
+        if (handle == IntPtr.Zero) return false;
+        if (!NativeLibrary.TryGetExport(handle, "qzi_abi_features", out IntPtr features) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_zimage_lora_layout", out IntPtr layout) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_generate_zimage_lora", out _))
+            return false;
+
+        uint bits = ((delegate* unmanaged<uint>)features)();
+        if ((bits & NativeMethods.FeatureZImageLora) == 0) return false;
+
+        nuint nativeSize = ((delegate* unmanaged<nuint>)layout)();
+        Check("qzi_zimage_lora_request", nativeSize, sizeof(QziZImageLoraRequest));
         return true;
     }
 

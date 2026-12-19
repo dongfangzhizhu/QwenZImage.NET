@@ -82,6 +82,14 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
     public bool SupportsLowVram => AbiGuard.LowVramSupported;
 
     /// <summary>
+    /// Whether the loaded native library implements the seventh additive ABI v1
+    /// increment: Z-Image LoRA adapters on plain text-to-image requests. An
+    /// older v1 library keeps serving plain Z-Image and ControlNet / inpaint
+    /// requests but does not export qzi_generate_zimage_lora().
+    /// </summary>
+    public bool SupportsZImageLora => AbiGuard.ZImageLoraSupported;
+
+    /// <summary>
     /// Creates a native engine instance. With no options,
     /// <c>QwenZImage.config.json</c> is loaded automatically and its model
     /// directories are passed straight into the native backend; an explicit
@@ -574,7 +582,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
         QziQwen21Request request = BuildQwen21Request(options, prompt, negative,
                                                        tier, lora);
 
-        return Invoke(&request, null, null, null, null, null, null, callbacks,
+        return Invoke(&request, null, null, null, null, null, null, null, callbacks,
                       cancellationToken, out elapsed);
     }
 
@@ -623,7 +631,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             };
             // The native call is synchronous, so both pins stay alive until
             // Invoke returns and the caller owns the resulting PNG buffer.
-            return Invoke(null, null, &request, null, null, null, null, callbacks,
+            return Invoke(null, null, &request, null, null, null, null, null, callbacks,
                           cancellationToken, out elapsed);
         }
     }
@@ -689,7 +697,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             };
             // The native call is synchronous, so both pins stay alive until
             // Invoke returns and the caller owns the resulting PNG buffer.
-            return Invoke(null, null, null, null, &request, null, null, callbacks,
+            return Invoke(null, null, null, null, &request, null, null, null, callbacks,
                           cancellationToken, out elapsed);
         }
     }
@@ -759,8 +767,8 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                 };
                 // The native call is synchronous, so every GCHandle and all
                 // three fixed pins stay alive until Invoke returns.
-                return Invoke(null, null, null, null, null, null, &request, callbacks,
-                          cancellationToken, out elapsed);
+                return Invoke(null, null, null, null, null, null, &request, null, callbacks,
+                              cancellationToken, out elapsed);
             }
         }
         finally
@@ -800,13 +808,24 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
         ArgumentNullException.ThrowIfNull(options);
         RequestValidator.Validate(options);
         ThrowIfDisposed();
+        // Z-Image LoRA is additive in ABI v1 (seventh increment): only probe
+        // and call the new entry point when a LoRA is actually requested, so
+        // older libraries keep serving plain text-to-image unchanged.
+        bool hasLora = !string.IsNullOrEmpty(options.Lora);
+        if (hasLora && !AbiGuard.ZImageLoraSupported)
+            throw new QziException(QziStatus.Unsupported,
+                "The loaded native library does not implement Z-Image LoRA adapters " +
+                "(qzi_generate_zimage_lora is not exported). Rebuild QwenZImageNative " +
+                "from the matching source tree; plain Z-Image text-to-image " +
+                "generation without a LoRA is unaffected.");
         cancellationToken.ThrowIfCancellationRequested();
 
         using var prompt = new Utf8PinnedString(options.Prompt);
         using var checkpoint = new Utf8PinnedString(options.Checkpoint);
+        using var lora = new Utf8PinnedString(hasLora ? options.Lora : null);
         using var callbacks = new CallbackScope(progress, cancellationToken);
 
-        QziZImageRequest request = new()
+        QziZImageRequest baseRequest = new()
         {
             Prompt = prompt.Pointer,
             Checkpoint = checkpoint.Pointer,
@@ -816,7 +835,20 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             Flags = 0
         };
 
-        return Invoke(null, &request, null, null, null, null, null, callbacks,
+        if (hasLora)
+        {
+            QziZImageLoraRequest loraRequest = new()
+            {
+                Base = baseRequest,
+                Lora = lora.Pointer,
+                LoraScale = options.EffectiveLoraScale,
+                Flags = 0
+            };
+            return Invoke(null, null, null, null, null, null, null, &loraRequest,
+                          callbacks, cancellationToken, out elapsed);
+        }
+
+        return Invoke(null, &baseRequest, null, null, null, null, null, null, callbacks,
                       cancellationToken, out elapsed);
     }
 
@@ -867,7 +899,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             };
             // The native call is synchronous, so the pin stays alive until
             // Invoke returns and the caller owns the resulting PNG buffer.
-            return Invoke(null, null, null, &request, null, null, null, callbacks,
+            return Invoke(null, null, null, &request, null, null, null, null, callbacks,
                           cancellationToken, out elapsed);
         }
     }
@@ -933,7 +965,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                 // carry options.Flags and the validator keeps both at zero.
                 Flags = 0
             };
-            return Invoke(null, null, null, null, null, &request, null, callbacks,
+            return Invoke(null, null, null, null, null, &request, null, null, callbacks,
                           cancellationToken, out elapsed);
         }
     }
@@ -942,10 +974,11 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                             QziQwen21EditRequest* edit, QziZImageControlRequest* control,
                             QziQwen21EditExRequest* editEx, QziZImageInpaintRequest* inpaint,
                             QziQwen21IdentityRefRequest* identityRef,
+                            QziZImageLoraRequest* zimageLora,
                             CallbackScope scope,
                             CancellationToken cancellationToken, out TimeSpan elapsed)
     {
-        // Exactly one of the seven request pointers is non-null. The callbacks
+        // Exactly one of the eight request pointers is non-null. The callbacks
         // struct is a local copy whose address stays valid for the whole
         // synchronous call; the owning scope keeps the live-token entry alive.
         QziCallbacks callbacks = scope.Callbacks;
@@ -976,6 +1009,9 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             else if (control is not null)
                 status = NativeMethods.GenerateZImageControl(engine, control, &callbacks, &image,
                                                              error, NativeMethods.ErrorCapacity);
+            else if (zimageLora is not null)
+                status = NativeMethods.GenerateZImageLora(engine, zimageLora, &callbacks, &image,
+                                                          error, NativeMethods.ErrorCapacity);
             else if (qwen is not null)
                 status = NativeMethods.GenerateQwen21(engine, qwen, &callbacks, &image,
                                                       error, NativeMethods.ErrorCapacity);

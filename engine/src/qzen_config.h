@@ -35,6 +35,8 @@ typedef struct qzen_config {
     char zimage_tokenizer_path[QZEN_CONFIG_PATH_MAX];
     /* Z-Image Turbo Fun ControlNet Union checkpoint (file or directory). */
     char zimage_control_dir[QZEN_CONFIG_PATH_MAX];
+    /* Z-Image Turbo LoRA adapters (bare file names resolved inside). */
+    char zimage_lora_dir[QZEN_CONFIG_PATH_MAX];
     char text_cache_dir[QZEN_CONFIG_PATH_MAX];
     char source[QZEN_CONFIG_PATH_MAX];
 } qzen_config;

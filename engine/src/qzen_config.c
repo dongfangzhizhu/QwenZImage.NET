@@ -42,6 +42,7 @@ static const config_field config_fields[] = {
     CONFIG_FIELD(zimage_text_dir),
     CONFIG_FIELD(zimage_tokenizer_path),
     CONFIG_FIELD(zimage_control_dir),
+    CONFIG_FIELD(zimage_lora_dir),
     CONFIG_FIELD(text_cache_dir),
 };
 
@@ -320,6 +321,7 @@ static const struct {
     {"QZI_ZIMAGE_TEXT_DIR",      "zimage_text_dir"},
     {"QZI_ZIMAGE_TOKENIZER_PATH","zimage_tokenizer_path"},
     {"QZI_ZIMAGE_CONTROL_DIR",   "zimage_control_dir"},
+    {"QZI_ZIMAGE_LORA_DIR",      "zimage_lora_dir"},
     {"QZI_MODEL_CACHE",          "text_cache_dir"},
 };
 

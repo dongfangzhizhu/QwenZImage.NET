@@ -1005,6 +1005,149 @@ static int check_memory_profile(qzi_engine *engine, int is_reference,
     return 0;
 }
 
+/* Z-Image LoRA is the SEVENTH additive ABI v1 increment. All of these are
+ * rejected in qzi.c before the vtable is called, so they run on both backends
+ * without model weights. Returns the number of rejected requests. */
+static int check_zimage_lora_validation(qzi_engine *engine,
+                                        const qzi_zimage_request *base,
+                                        char *error, size_t error_cap)
+{
+    char long_name[QZI_LORA_NAME_MAX + 2];
+    qzi_zimage_lora_request r;
+    qzi_image image;
+    int index, rejected = 0;
+    struct {
+        const char *lora;
+        float scale;
+    } cases[] = {
+        {"../escape.safetensors", 1.0f},
+        {"C:escape.safetensors", 1.0f},
+        {"a\\b.safetensors", 1.0f},
+        {NULL, 1.0f},                 /* filled with long_name below */
+        {NULL, 2.0f},                 /* scale without an adapter */
+        {"a.safetensors", 5.0f},
+        {"a.safetensors", -1.0f},
+        {"a.safetensors", 0.01f},
+        {"a.safetensors", 4.01f},
+    };
+
+    memset(&image, 0, sizeof(image));
+    memset(long_name, 'a', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    cases[3].lora = long_name;       /* QZI_LORA_NAME_MAX + 1 bytes */
+
+    for (index = 0; index < (int)(sizeof(cases) / sizeof(cases[0])); index++) {
+        memset(&r, 0, sizeof(r));
+        r.base = *base;
+        r.lora = cases[index].lora;
+        r.lora_scale = cases[index].scale;
+        if (qzi_generate_zimage_lora(engine, &r, NULL, &image, error,
+                                     error_cap) != QZI_ERR_INVALID_ARGUMENT) {
+            fprintf(stderr, "FAIL: zimage lora validation case %d (%s)\n",
+                    index, error[0] ? error : "no error");
+            failures++;
+        }
+        rejected++;
+    }
+
+    /* Reserved flags and a NULL request are rejected before the adapter name
+     * is even looked at. */
+    memset(&r, 0, sizeof(r));
+    r.base = *base;
+    r.lora = "nf2-dedistill-lora.safetensors";
+    r.lora_scale = 1.0f;
+    r.flags = 1;
+    if (qzi_generate_zimage_lora(engine, &r, NULL, &image, error,
+                                 error_cap) != QZI_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "FAIL: zimage lora reserved flags (%s)\n",
+                error[0] ? error : "no error");
+        failures++;
+    }
+    rejected++;
+    if (qzi_generate_zimage_lora(engine, NULL, NULL, &image, error,
+                                 error_cap) != QZI_ERR_INVALID_ARGUMENT) {
+        fprintf(stderr, "FAIL: zimage lora NULL request (%s)\n",
+                error[0] ? error : "no error");
+        failures++;
+    }
+    rejected++;
+    return rejected;
+}
+
+/* With the deterministic backend a Z-Image LoRA request must be observable in
+ * the bytes: the adapter name and its strength each change the output, while
+ * dropping the adapter restores the byte-identical plain t2i baseline. Five
+ * successful generations, called only for `reference`. */
+static void check_zimage_lora_generation(qzi_engine *engine,
+                                         const qzi_zimage_request *base,
+                                         char *error, size_t error_cap)
+{
+    qzi_zimage_lora_request r;
+    qzi_callbacks callbacks;
+    qzi_image p, x, y, z, w;
+    qzi_status status;
+
+    memset(&p, 0, sizeof(p)); memset(&x, 0, sizeof(x));
+    memset(&y, 0, sizeof(y)); memset(&z, 0, sizeof(z));
+    memset(&w, 0, sizeof(w));
+    memset(&callbacks, 0, sizeof(callbacks));
+    memset(&r, 0, sizeof(r));
+    r.base = *base;
+    callbacks.progress = on_progress;
+
+    status = qzi_generate_zimage(engine, base, NULL, &p, error, error_cap);
+    CHECK(status == QZI_OK, "zimage lora baseline t2i generate");
+
+    r.lora = "nf2-dedistill-lora.safetensors";
+    r.lora_scale = 0.0f;   /* ABI default -> effective 1.0 */
+    model_load_seen = 0;
+    status = qzi_generate_zimage_lora(engine, &r, &callbacks, &x, error,
+                                      error_cap);
+    CHECK(status == QZI_OK, "zimage lora generate");
+    if (status != QZI_OK) fprintf(stderr, "  zimage lora error: %s\n", error);
+    CHECK(is_png(&x), "zimage lora png signature");
+    CHECK(x.width == 64 && x.height == 64, "zimage lora dimensions");
+    CHECK(status != QZI_OK ||
+          (p.size == x.size && memcmp(p.data, x.data, p.size) != 0),
+          "zimage lora changes output bytes");
+    CHECK(model_load_seen == 1, "zimage adapter switch emits model load phase");
+
+    r.lora_scale = 2.0f;
+    model_load_seen = 0;
+    status = qzi_generate_zimage_lora(engine, &r, &callbacks, &y, error,
+                                      error_cap);
+    CHECK(status == QZI_OK, "zimage lora scale generate");
+    CHECK(status != QZI_OK ||
+          (x.size == y.size && memcmp(x.data, y.data, x.size) != 0),
+          "zimage lora_scale changes output bytes");
+    CHECK(model_load_seen == 1, "zimage scale change emits model load phase");
+
+    r.lora = "other-adapter.safetensors";
+    r.lora_scale = 1.0f;
+    status = qzi_generate_zimage_lora(engine, &r, &callbacks, &z, error,
+                                      error_cap);
+    CHECK(status == QZI_OK, "zimage lora name generate");
+    CHECK(status != QZI_OK ||
+          (x.size == z.size && memcmp(x.data, z.data, x.size) != 0),
+          "zimage adapter name changes output bytes");
+
+    /* Dropping the adapter returns the historical plain t2i bytes. */
+    r.lora = NULL;
+    r.lora_scale = 0.0f;
+    model_load_seen = 0;
+    status = qzi_generate_zimage_lora(engine, &r, NULL, &w, error, error_cap);
+    CHECK(status == QZI_OK, "zimage lora cleared generate");
+    CHECK(status != QZI_OK ||
+          (p.size == w.size && memcmp(p.data, w.data, p.size) == 0),
+          "clearing the adapter restores plain t2i bytes");
+
+    qzi_image_release(engine, &p);
+    qzi_image_release(engine, &x);
+    qzi_image_release(engine, &y);
+    qzi_image_release(engine, &z);
+    qzi_image_release(engine, &w);
+}
+
 /* A backend built against the pre-edit qzi_backend.h has no edit slot.
  * Registering one must keep text-to-image intact, and the additive edit entry
  * point must answer QZI_ERR_UNSUPPORTED instead of calling a NULL pointer.
@@ -1071,6 +1214,7 @@ static void check_legacy_backend(const qzi_engine_config *config,
     qzi_zimage_inpaint_request p;
     qzi_qwen21_identity_ref_request id;
     qzi_zimage_request z;
+    qzi_zimage_lora_request lr;
     qzi_image image;
     qzi_engine *engine = NULL;
     qzi_status status;
@@ -1083,6 +1227,7 @@ static void check_legacy_backend(const qzi_engine_config *config,
     memset(&p, 0, sizeof(p));
     memset(&id, 0, sizeof(id));
     memset(&z, 0, sizeof(z));
+    memset(&lr, 0, sizeof(lr));
     memset(&image, 0, sizeof(image));
     memset(rgb, 0x33, sizeof(rgb));
     memset(mask, 255, sizeof(mask));
@@ -1090,6 +1235,9 @@ static void check_legacy_backend(const qzi_engine_config *config,
     z.width = 64;
     z.height = 64;
     z.seed = 42;
+    lr.base = z;
+    lr.lora = "nf2-dedistill-lora.safetensors";
+    lr.lora_scale = 1.0f;
     c.base = z;
     c.control_rgb = rgb;
     c.control_width = 64;
@@ -1119,14 +1267,16 @@ static void check_legacy_backend(const qzi_engine_config *config,
     legacy.health = legacy_health;
     legacy.unload = legacy_unload;
     legacy.release_image = legacy_release;
-    /* All six additive slots stay NULL: a backend compiled before the
-     * low-VRAM increment must still load and answer UNSUPPORTED. */
+    /* All seven additive slots stay NULL: a backend compiled before the
+     * low-VRAM / Z-Image LoRA increments must still load and answer
+     * UNSUPPORTED. */
     legacy.generate_qwen21_edit = NULL;
     legacy.generate_zimage_control = NULL;
     legacy.generate_qwen21_edit_ex = NULL;
     legacy.generate_zimage_inpaint = NULL;
     legacy.generate_qwen21_identity_ref = NULL;
     legacy.set_memory_profile = NULL;
+    legacy.generate_zimage_lora = NULL;
 
     CHECK(qzi_register_backend(&legacy) == QZI_OK, "register legacy backend");
     status = qzi_engine_create(config, &engine, error, cap);
@@ -1158,6 +1308,9 @@ static void check_legacy_backend(const qzi_engine_config *config,
               "legacy backend rejects memory profile");
         CHECK(qzi_engine_memory_plan(engine, NULL, error, cap) == QZI_ERR_INVALID_ARGUMENT,
               "legacy backend memory plan NULL out validated");
+        CHECK(qzi_generate_zimage_lora(engine, &lr, NULL, &image, error, cap) ==
+                  QZI_ERR_UNSUPPORTED,
+              "legacy backend rejects Z-Image LoRA");
         qzi_engine_destroy(engine);
     }
     CHECK(qzi_register_backend(NULL) == QZI_OK, "restore default backend");
@@ -1239,7 +1392,9 @@ int main(void)
           "identity-reference feature advertised");
     CHECK((qzi_abi_features() & QZI_FEATURE_LOW_VRAM) != 0,
           "low-VRAM feature advertised");
-    CHECK(qzi_abi_features() == 0x3Fu, "feature mask is 0x3F");
+    CHECK((qzi_abi_features() & QZI_FEATURE_ZIMAGE_LORA) != 0,
+          "Z-Image LoRA feature advertised");
+    CHECK(qzi_abi_features() == 0x7Fu, "feature mask is 0x7F");
     CHECK(qzi_qwen21_edit_layout() == sizeof(qzi_qwen21_edit_request),
           "edit request layout size");
     CHECK(qzi_zimage_control_layout() == sizeof(qzi_zimage_control_request),
@@ -1252,6 +1407,8 @@ int main(void)
           "identity-ref request layout size");
     CHECK(qzi_memory_plan_layout() == sizeof(qzi_memory_plan),
           "memory plan layout size");
+    CHECK(qzi_zimage_lora_layout() == sizeof(qzi_zimage_lora_request),
+          "Z-Image LoRA request layout size");
     CHECK(strcmp(qzi_status_text(QZI_ERR_BUSY),
                  "a generation owns the device") == 0, "status text");
     CHECK(qzi_abi_layout(sizes, QZI_LAYOUT_SLOTS) == QZI_OK, "abi layout");
@@ -1356,6 +1513,7 @@ int main(void)
         CHECK(is_png(&a), "zimage png signature");
         qzi_image_release(engine, &a);
 
+        check_zimage_lora_generation(engine, &zimage, error, sizeof(error));
         check_control_generation(engine, &zimage, error, sizeof(error));
         /* Keep the Z-Image generations together: the last four requests must
          * remain qwen21 advanced edits so the resident-model assertion below
@@ -1395,6 +1553,8 @@ int main(void)
      * call, so these run on the real CUDA build too. */
     extra_rejected += check_lora_validation(engine, &qwen, error,
                                             sizeof(error));
+    extra_rejected += check_zimage_lora_validation(engine, &zimage, error,
+                                                   sizeof(error));
     extra_rejected += check_edit_validation(engine, &qwen, error,
                                             sizeof(error));
     extra_rejected += check_control_validation(engine, &zimage, error,
@@ -1409,10 +1569,10 @@ int main(void)
     CHECK(qzi_engine_health(engine, &health, error, sizeof(error)) == QZI_OK,
           "health");
     if (reference) {
-        /* 2 baseline + 2 LoRA + 1 zimage + 6 control (1 plain t2i + 5
-         * control) + 5 inpaint (1 plain control + 4 inpaint) + 3 image-edit
-         * + 4 advanced-edit + 6 identity-ref generations. */
-        CHECK(health.served == 29, "served counter");
+        /* 2 baseline + 2 LoRA + 1 zimage + 5 Z-Image LoRA + 6 control
+         * (1 plain t2i + 5 control) + 5 inpaint (1 plain control + 4 inpaint)
+         * + 3 image-edit + 4 advanced-edit + 6 identity-ref generations. */
+        CHECK(health.served == 34, "served counter");
         CHECK(health.rejected == 2 + extra_rejected, "rejected counter");
         CHECK(health.reference_backend == 1, "reference backend flag");
         /* The last four generations are qwen21 advanced edits, so the resident

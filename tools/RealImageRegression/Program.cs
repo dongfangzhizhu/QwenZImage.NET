@@ -307,7 +307,7 @@ internal sealed class RegressionCase
         "zimage" => new ZImageOptions
         {
             Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
-            Checkpoint = Checkpoint
+            Checkpoint = Checkpoint, Lora = Lora, LoraScale = LoraScale
         },
         _ => throw new InvalidDataException($"unknown model \"{Model}\" in case {Id}")
     };
@@ -322,7 +322,11 @@ internal sealed class RegressionCase
             if (Guidance is not null) s.Append($" guidance={Guidance}");
             if (Lora is not null) s.Append($" lora={Lora} scale={LoraScale ?? 1.0f}");
         }
-        else s.Append($" checkpoint={Checkpoint ?? "bf16"}");
+        else
+        {
+            s.Append($" checkpoint={Checkpoint ?? "bf16"}");
+            if (Lora is not null) s.Append($" lora={Lora} scale={LoraScale ?? 1.0f}");
+        }
         return s.ToString();
     }
 }

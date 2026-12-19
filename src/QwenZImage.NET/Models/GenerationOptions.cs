@@ -285,6 +285,25 @@ public record ZImageOptions : GenerationOptions
     /// </summary>
     public string? Checkpoint { get; init; } = "bf16";
 
+    /// <summary>
+    /// Bare LoRA adapter file name (≤ 255 UTF-8 bytes) resolved inside the
+    /// engine's <c>zimage_lora_dir</c>. Works for BF16 / Quanto and Nunchaku
+    /// checkpoints; changing the adapter or its scale forces a DiT reload.
+    /// Forbidden: path separators, ':', '..' and control characters. Only
+    /// supported on plain text-to-image requests (not ControlNet / inpainting).
+    /// </summary>
+    public string? Lora { get; init; }
+
+    /// <summary>0.05..4, defaults to 1.0. Requires <see cref="Lora"/>.</summary>
+    public float? LoraScale { get; init; }
+
+    /// <summary>
+    /// The effective LoRA strength (1.0 when <see cref="LoraScale"/> is null).
+    /// Without a <see cref="Lora"/> the client sends the ABI sentinel 0.0f
+    /// instead, which the native layer interprets as this same default.
+    /// </summary>
+    public float EffectiveLoraScale => LoraScale ?? 1.0f;
+
     /// <inheritdoc/>
     public override GenerationModel Model => GenerationModel.ZImage;
 }
