@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 - NuGet: <https://www.nuget.org/packages/QwenZImage.NET>
 - Repository: <https://github.com/dongfangzhizhu/QwenZImage.NET>
-- Version: **0.4.0**
+- Version: **0.4.2** · [Release notes](#release-notes)
 
 ## Contents
 
@@ -20,7 +20,7 @@ English | [简体中文](README.zh-CN.md)
 - [Parameter rules](#parameter-rules)
 - [NuGet package contents](#nuget-package-contents)
 - [Build from source](#build-from-source)
-- [What's new in 0.4.0](#whats-new-in-040)
+- [Release notes](#release-notes)
 - [Documentation](#documentation)
 - [License](#license)
 
@@ -91,11 +91,36 @@ SupportsInpaint        SupportsIdentityReference SupportsLowVram
 SupportsZImageLora
 ```
 
+### Z-Image LoRA adapters
+
+`ZImageOptions.Lora` / `LoraScale` attach a ComfyUI-style adapter loaded from `zimage_lora_dir` (or `QZI_ZIMAGE_LORA_DIR`) to **plain text-to-image only**:
+
+```csharp
+using GenerationResult lora = await client.GenerateZImageAsync(
+    new ZImageOptions
+    {
+        Prompt = "A red fox walks through fresh snow, cinematic light",
+        Width = 512, Height = 512, Seed = 42, Checkpoint = "bf16",
+        Lora = "nf2-dedistill-lora.safetensors", LoraScale = 0.5f
+    }, progress);
+```
+
+| Aspect | Behavior |
+| --- | --- |
+| Scope | Plain Z-Image t2i only; `ZImageControlOptions` / `ZImageInpaintOptions` reject `Lora` |
+| Validation | Bare file name (≤ 255 UTF-8 bytes) resolved in `zimage_lora_dir`; `LoraScale ∈ [0.05, 4]` (default 1.0); non-zero scale requires `Lora` |
+| Adapter keys | ComfyUI naming `[transformer.\|diffusion_model.]{layers\|noise_refiner\|context_refiner}.N.<module>.{lora_A\|lora_B}.weight` (aliases `.lora.down.weight` / `.lora.up.weight` / `.lora_down.weight` / `.lora_up.weight`); non-block projections `t_embedder.mlp.0\|2`, `x_embedder` (`all_x_embedder.2-1`), `cap_embedder.1`, `final_layer.linear`, `final_layer.adaLN_modulation.1` (and `all_final_layer.2-1.*` aliases) |
+| Strength | `LoraScale`, multiplied per module by `alpha / rank` when `{module}.alpha` is present (ComfyUI semantics) |
+| Weight formats | BF16 / Quanto: merged in place as BF16 (`W + strength * up @ down`); Nunchaku SVDQ int4: 4-bit pack retained, adapter computed as an additive BF16 low-rank branch |
+| Unsupported | DoRA (`{module}.dora_scale`) adapters are rejected explicitly |
+| Cost | Changing the adapter or scale reloads the DiT and reports a `ModelLoad` phase |
+| Probing | Check `client.SupportsZImageLora` (backed by `QZI_FEATURE_ZIMAGE_LORA = 0x40` and `qzi_zimage_lora_layout()`) before the first LoRA request |
+
 ### Key semantics
 
 - **Identity reference**: follows Wan2GP `image_refs` with 1–10 weighted reference images. The real CUDA backend starts from pure noise and conditions on both VAE reference latents and the full Qwen3-VL vision tower (`<|image_pad|>` + deepstack + image-grid mRoPE); the DiT uses Wan2GP's 4-slot joint expansion.
 - **Low-VRAM profiles**: `auto` resolves from device VRAM; `high` / `balanced` / `low` / `lowest` adjust the CUDA allocator release threshold (24 GiB default, 256 MiB for `lowest`) and the reference encode cap (768 → 512 / 384 px). `low` / `lowest` also enable per-block DiT swapping: only one layer stays on the GPU while the other 31 stream from the checkpoint per step, reducing DiT VRAM from about 6.8 GiB to about 0.2 GiB. Output is numerically equivalent rather than byte-identical: at 512×512 with the same seed the measured drift vs `high` is 1.28/255 mean absolute pixel difference (PSNR 36.2 dB), and the process GPU peak drops from 9,958 MiB to 3,494 MiB; requests with LoRA fall back to fully resident. The WebUI exposes a `VRAM: ...` selector in the header.
-- **Z-Image LoRA**: `ZImageOptions.Lora` / `LoraScale` apply a ComfyUI-style `.safetensors` adapter from `zimage_lora_dir` to plain text-to-image only (`ZImageControlOptions` / `ZImageInpaintOptions` reject `Lora`). BF16 / Quanto weights are merged in place as BF16 (`W + strength * up @ down`); Nunchaku SVDQ int4 keeps its 4-bit pack and adds an additive BF16 low-rank branch. Key names accept optional `transformer.` / `diffusion_model.` prefixes, `.lora_A.weight` / `.lora.down.weight` style aliases, block plus non-block projections, and `{module}.alpha` scaling (`effective = scale * alpha / rank`, matching ComfyUI); DoRA (`dora_scale`) is explicitly rejected. Switching adapter or scale reloads the DiT (`ModelLoad`). Probe `SupportsZImageLora` before use.
+- **Z-Image LoRA**: ComfyUI-style `.safetensors` adapters for plain Z-Image text-to-image — see [Z-Image LoRA adapters](#z-image-lora-adapters).
 - **Control images**: the core library consumes raw rasters and performs no pose / edge / depth estimation; the WebUI turns ordinary photos into guides.
 - **Concurrency**: one engine serves one request at a time; a concurrent call returns `QZI_ERR_BUSY`. Use `QziGenerationQueue` for multiple callers — it provides `Queued / Running / Done / Error / Cancelled` states, `WatchAsync()` events, cancellation and retry.
 
@@ -229,7 +254,7 @@ Rules are validated in both .NET and native layers, so clearly invalid requests 
 
 ## NuGet package contents
 
-Using `QwenZImage.NET.0.4.0.nupkg` as an example:
+Using `QwenZImage.NET.0.4.2.nupkg` as an example:
 
 ```text
 ├─ lib/net10.0/QwenZImage.NET.dll
@@ -262,7 +287,21 @@ scripts/build-native-cuda.sh     # Linux
 
 The CUDA build defaults to a fat binary covering Ampere through Blackwell. `QziClientOptions.NativeLibraryPath` or `QZI_NATIVE_LIBRARY` selects a locally built library without replacing the bundled reference runtime.
 
-## What's new in 0.4.0
+## Release notes
+
+### 0.4.2
+
+- **Z-Image LoRA adapters** — seventh additive ABI v1 increment (`QZI_FEATURE_ZIMAGE_LORA = 0x40`, `qzi_zimage_lora_request`, `qzi_generate_zimage_lora()`, `qzi_zimage_lora_layout()`): ComfyUI-compatible key names (block and non-block projections, optional `transformer.` / `diffusion_model.` prefixes and `.lora.down` / `.lora.up` aliases), `alpha/rank` scaling, BF16 in-place merge plus a Nunchaku SVDQ int4 low-rank branch; DoRA rejected explicitly; switching adapter / scale / checkpoint reloads the DiT and reports `ModelLoad`.
+- **Verified on a real GPU** — RTX 4090 / CUDA 13.3 regression 6/6 passed: BF16 without LoRA, BF16 LoRA at scale 1.0 and 0.5, `alpha = 32, rank = 64` at scale 1.0 (byte-identical to scale 0.5), Nunchaku r32 with and without LoRA; managed tests 151 + 123 passed.
+- **WebUI and model downloads** — `/api/health` exposes `supports_zimage_lora`; the LoRA field is shown only for plain Z-Image t2i when supported; download catalogue extended with the `zimage-loras` group (`ChenDY/NitroFusion2` `nf2-dedistill-lora.safetensors`, 7 groups / 33 files).
+- **Performance report** — Release benchmark report and bilingual README ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)): 24/24 cases, 1,189.4 s cumulative.
+
+### 0.4.1
+
+- WebUI English / Chinese i18n with a `?lang` override.
+- Fixed `QziGenerationQueue` publishing the `Queued` snapshot before enqueueing so state events stay ordered.
+
+### 0.4.0
 
 0.4.0 focuses on Python (Wan2GP / Diffusers) parity, CUDA inference performance and managed concurrency/safety while keeping **C ABI v1 100% binary compatible**:
 
@@ -270,7 +309,6 @@ The CUDA build defaults to a fat binary covering Ampere through Blackwell. `QziC
 - **Qwen-Image 2.1 parity and speed** — default text-tower front/back truncation (`drop_idx = 14`, `QZEN_Q21_POST_DROP`), 36-layer RAM-resident text cache (`QZEN_TEXT_RAM_CACHE`), fixed multi-reference identity conditioning, multi-image `cu_seqlens` segmented attention, GPU 3D→1D RoPE residue, Base CFG + identity crashes, CFG norm rescaling (`QZEN_Q21_CFG_NORM`), Red Canvas margin/step alignment, arbitrary-rank LoRA, `img_mlp.*` merging and fused VAE `rms_norm_silu`.
 - **Z-Image and quantized loaders** — fixed the `hidden_states[-2]` text-layer offset, asymmetric encoder downsampling padding `(0,1,0,1)`, full FP8 E4M3 range with 128×128 block scaling, GGUF Q4_0/Q4_1/Q5_0/Q5_1 offset overrides plus Q2_K/Q3_K; stream-ordered async modulation upload (264 sync stalls removed per image), cached VAE, text-encoder reuse across `bf16 ↔ nunchaku` switches, OpenMP Nunchaku packing.
 - **SDK / queue** — mid-step cooperative cancellation for Qwen-Image 2.1 and Z-Image; startup resolves the default `memory_profile` from live VRAM; complete config chain for the four Z-Image per-component overrides; `QziGenerationQueue` uses an immutable snapshot under lock, bounded channel and event-driven `WaitForIdleAsync`; `QziRasterImage` uses `ArrayPool` and supports palette (`PLTE`/`tRNS`) and 16-bit PNG; `qzi_png` uses streaming CRC32 with a thread-safe table.
-- **Z-Image LoRA** — additive ABI v1 increment (`QZI_FEATURE_ZIMAGE_LORA = 0x40`, `qzi_generate_zimage_lora()`): ComfyUI-compatible key names (block + non-block projections, prefixes and aliases), `alpha/rank` scaling, BF16 in-place merge plus Nunchaku SVDQ int4 low-rank branch; DoRA explicitly rejected; WebUI shows the LoRA field only for plain Z-Image t2i when `supports_zimage_lora` is reported.
 - **WebUI security and preprocessing** — local file paths for `identity_refs` are blocked by default (base64 / data URLs only; opt in with `QZI_WEBUI_ALLOW_LOCAL_PATHS=1`), state-changing `GET /api/unload` removed (POST only), sanitised 500 responses, `WebUiConfig` preserved `memory_profile`, downloader resets stale fragments on HTTP 416, DWPose RGB→BGR and empty-pose fixes plus hand/face keypoints.
 
 0.3.x added the full Qwen3-VL vision tower for identity reference, true low-VRAM block swap and per-component Z-Image overrides.

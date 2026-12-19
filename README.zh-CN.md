@@ -6,7 +6,7 @@
 
 - NuGet：<https://www.nuget.org/packages/QwenZImage.NET>
 - 仓库：<https://github.com/dongfangzhizhu/QwenZImage.NET>
-- 当前版本：**0.4.0**
+- 当前版本：**0.4.2** · [版本更新记录](#版本更新记录)
 
 ## 目录
 
@@ -20,7 +20,7 @@
 - [参数规则](#参数规则)
 - [NuGet 包内容](#nuget-包内容)
 - [从源码构建](#从源码构建)
-- [0.4.0 更新摘要](#040-更新摘要)
+- [版本更新记录](#版本更新记录)
 - [文档索引](#文档索引)
 - [许可与声明](#许可与声明)
 
@@ -91,11 +91,36 @@ SupportsInpaint        SupportsIdentityReference SupportsLowVram
 SupportsZImageLora
 ```
 
+### Z-Image LoRA 适配器
+
+`ZImageOptions.Lora` / `LoraScale` 为**纯 Z-Image 文生图**挂载 ComfyUI 风格的 `.safetensors` 适配器，文件从 `zimage_lora_dir`（或 `QZI_ZIMAGE_LORA_DIR`）解析：
+
+```csharp
+using GenerationResult lora = await client.GenerateZImageAsync(
+    new ZImageOptions
+    {
+        Prompt = "一只红狐走过新雪，电影感光线",
+        Width = 512, Height = 512, Seed = 42, Checkpoint = "bf16",
+        Lora = "nf2-dedistill-lora.safetensors", LoraScale = 0.5f
+    }, progress);
+```
+
+| 方面 | 行为 |
+| --- | --- |
+| 适用范围 | 仅纯 Z-Image 文生图；`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被拒绝 |
+| 校验 | 裸文件名（≤ 255 UTF-8 字节）在 `zimage_lora_dir` 内解析；`LoraScale ∈ [0.05, 4]`（默认 1.0）；非零 scale 必须带 `Lora` |
+| 适配器键名 | ComfyUI 命名 `[transformer.\|diffusion_model.]{layers\|noise_refiner\|context_refiner}.N.<module>.{lora_A\|lora_B}.weight`（别名 `.lora.down.weight` / `.lora.up.weight` / `.lora_down.weight` / `.lora_up.weight`）；非 block 投影 `t_embedder.mlp.0\|2`、`x_embedder`（`all_x_embedder.2-1`）、`cap_embedder.1`、`final_layer.linear`、`final_layer.adaLN_modulation.1`（及 `all_final_layer.2-1.*` 别名） |
+| 强度 | `LoraScale`；存在 `{module}.alpha` 时按 ComfyUI 语义乘以 `alpha / rank` |
+| 权重格式 | BF16 / Quanto：就地合并为 BF16（`W + strength * up @ down`）；Nunchaku SVDQ int4：保留 4-bit pack，adapter 以可加 BF16 低秩分支参与计算 |
+| 不支持 | DoRA（`{module}.dora_scale`）明确拒绝 |
+| 代价 | 切换 adapter 或 scale 会重载 DiT 并上报 `ModelLoad` |
+| 能力探测 | 首次 LoRA 请求前检查 `client.SupportsZImageLora`（对应 `QZI_FEATURE_ZIMAGE_LORA = 0x40` 与 `qzi_zimage_lora_layout()`） |
+
 ### 关键语义
 
 - **身份参考**：对齐 Wan2GP `image_refs`，支持 1–10 张带权重的参考图与编码上限。真实 CUDA 后端从纯噪声起步，用 VAE 参考 latent 与完整 Qwen3-VL 视觉塔（`<|image_pad|>` + deepstack + 图像 grid mRoPE）双条件化；DiT 采用 Wan2GP 的 4-slot joint 展开，可同时锁脸与大改服装。
 - **低显存 profile**：`auto` 按设备总显存选择预算；`high` / `balanced` / `low` / `lowest` 调整 CUDA 分配器释放阈值（默认 24 GiB，`lowest` 为 256 MiB）与参考图编码上限（768 → 512 / 384 px）。`low` / `lowest` 还启用真正的 **DiT 逐块换入换出**（mmgp block swapping）：GPU 只保留 1 层 INT8 权重，其余 31 层每步从 checkpoint 换入，DiT 显存从 6.8 GiB 降到约 0.2 GiB；输出数值等价但非逐字节一致（512² 同种子实测与 `high` 平均像素差 1.28/255、PSNR 36.2 dB，进程 GPU 峰值由 9,958 MiB 降至 3,494 MiB）；带 LoRA 时自动回退常驻。WebUI 顶栏提供 `VRAM: ...` 下拉。
-- **Z-Image LoRA**：`ZImageOptions.Lora` / `LoraScale` 从 `zimage_lora_dir` 加载 ComfyUI 风格的 `.safetensors` adapter，仅支持纯文生图（`ZImageControlOptions` / `ZImageInpaintOptions` 带 `Lora` 会被拒绝）。BF16 / Quanto 权重就地合并为 BF16（`W + strength * up @ down`）；Nunchaku SVDQ int4 保留 4-bit pack，额外挂可加 BF16 低秩分支。键名支持可选的 `transformer.` / `diffusion_model.` 前缀、`.lora_A.weight` / `.lora.down.weight` 等别名、block 与非 block 投影，以及 `{module}.alpha` 缩放（有效强度 `scale * alpha / rank`，对齐 ComfyUI）；DoRA（`dora_scale`）明确拒绝。切换 adapter 或 scale 会重新加载 DiT（`ModelLoad`）。调用前先探测 `SupportsZImageLora`。
+- **Z-Image LoRA**：仅纯文生图的 ComfyUI 风格 `.safetensors` 适配器，详见 [Z-Image LoRA 适配器](#z-image-lora-适配器)。
 - **控制图**：核心库按 **raw raster** 语义消费，不做姿态 / 边缘 / 深度估计；WebUI 负责把上传的普通照片预处理成 guide。
 - **并发**：一个 engine 同时只服务一个请求，并发会返回 `QZI_ERR_BUSY`。多调用方请用 `QziGenerationQueue` 串行分发；它提供 `Queued / Running / Done / Error / Cancelled` 状态、`WatchAsync()` 事件流、取消与重试。
 
@@ -229,7 +254,7 @@ ASP.NET Core Minimal API，Windows / Linux 同一套代码，提供 health、pre
 
 ## NuGet 包内容
 
-以 `QwenZImage.NET.0.4.0.nupkg` 为例：
+以 `QwenZImage.NET.0.4.2.nupkg` 为例：
 
 ```text
 ├─ lib/net10.0/QwenZImage.NET.dll
@@ -262,7 +287,21 @@ scripts/build-native-cuda.sh     # Linux
 
 CUDA 构建默认产出覆盖 Ampere → Blackwell 的 fat binary。通过 `QziClientOptions.NativeLibraryPath` 或 `QZI_NATIVE_LIBRARY` 即可指定本地构建的库，无需替换包内参考运行时。
 
-## 0.4.0 更新摘要
+## 版本更新记录
+
+### 0.4.2
+
+- **Z-Image LoRA 适配器** — 第七个 ABI v1 增量（`QZI_FEATURE_ZIMAGE_LORA = 0x40`、`qzi_zimage_lora_request`、`qzi_generate_zimage_lora()`、`qzi_zimage_lora_layout()`）：ComfyUI 兼容键名（block 与非 block 投影、可选 `transformer.` / `diffusion_model.` 前缀与 `.lora.down` / `.lora.up` 别名）、`alpha/rank` 缩放、BF16 就地合并与 Nunchaku SVDQ int4 低秩分支；DoRA 明确拒绝；切换 adapter / scale / checkpoint 会重载 DiT 并上报 `ModelLoad`。
+- **真机验证** — RTX 4090 / CUDA 13.3 回归 6/6 通过：BF16 无 LoRA、BF16 LoRA scale 1.0 与 0.5、`alpha = 32, rank = 64` scale 1.0（与 scale 0.5 逐字节一致）、Nunchaku r32 有无 LoRA；托管测试 151 + 123 通过。
+- **WebUI 与模型下载** — `/api/health` 暴露 `supports_zimage_lora`；仅纯 Z-Image 文生图且能力可用时显示 LoRA 字段；下载清单新增 `zimage-loras` 组（`ChenDY/NitroFusion2` 的 `nf2-dedistill-lora.safetensors`，共 7 组 33 个文件）。
+- **性能报告** — Release 性能基准报告与中英双语 README（[docs/PERFORMANCE.md](docs/PERFORMANCE.md)）：24/24 用例、累计 1,189.4 s。
+
+### 0.4.1
+
+- WebUI 中英文 i18n，支持 `?lang` 切换。
+- 修复 `QziGenerationQueue` 先发布 `Queued` 快照再入队，保证状态事件顺序。
+
+### 0.4.0
 
 0.4.0 围绕**与 Python（Wan2GP / Diffusers）的功能与数值一致性**、**CUDA 推理性能**及**托管层并发/安全性**进行全面升级，同时保持 **C ABI v1 100% 二进制兼容**（完整设计与对照清单见 [docs/UPGRADE_OPTIMIZATION_PLAN.md](docs/UPGRADE_OPTIMIZATION_PLAN.md)）：
 
@@ -270,7 +309,6 @@ CUDA 构建默认产出覆盖 Ampere → Blackwell 的 fat binary。通过 `QziC
 - **Qwen-Image 2.1 对齐与提速** — 文本编码默认前向后裁切（`drop_idx = 14`，`QZEN_Q21_POST_DROP`）与 36 层内存常驻缓存（`QZEN_TEXT_RAM_CACHE`）；修复多图身份参考 `visual_canvas` 覆盖、多图 `cu_seqlens` 分段注意力、GPU 3D→1D RoPE 残留、Base CFG + IdentityRef 崩溃、CFG 范数重缩放（`QZEN_Q21_CFG_NORM`）、Red Canvas 外扩步数/噪声对齐、LoRA 任意 rank 与 `img_mlp.*` 合并，以及 VAE 融合 `rms_norm_silu`。
 - **Z-Image 与量化加载器** — 修复 `hidden_states[-2]` 文本层偏移（默认 35 层）、编码器下采样不对称填充 `(0,1,0,1)`、FP8 E4M3 完整范围与 128×128 块缩放、GGUF Q4_0/Q4_1/Q5_0/Q5_1 偏移覆盖并补齐 Q2_K/Q3_K；调制参数改为 stream-ordered 异步上传（消除 264 次/图同步阻塞）、缓存 VAE、切换 `bf16 ↔ nunchaku` 复用文本编码器、OpenMP 并行化 Nunchaku pack。
 - **SDK / 队列** — 打通 Qwen-Image 2.1 与 Z-Image 中步协作取消；启动时按 live VRAM 解析默认 `memory_profile`；4 个 Z-Image 逐组件覆盖接入完整 `QziConfig` → `QziClientOptions` → `NativeConfigScope` 链路；`QziGenerationQueue` 改为加锁不可变快照 + 有界频道 + 事件驱动 `WaitForIdleAsync`；`QziRasterImage` 接入 `ArrayPool` 并支持调色板（`PLTE`/`tRNS`）与 16-bit PNG；`qzi_png` 改为零拷贝流式 CRC32 与线程安全静态表。
-- **Z-Image LoRA** — 第七个 ABI v1 增量（`QZI_FEATURE_ZIMAGE_LORA = 0x40`、`qzi_generate_zimage_lora()`）：ComfyUI 兼容键名（block + 非 block 投影、前缀与别名）、`alpha/rank` 缩放、BF16 就地合并与 Nunchaku SVDQ int4 低秩分支；DoRA 明确拒绝；WebUI 仅在纯 Z-Image 文生图且上报 `supports_zimage_lora` 时显示 LoRA 字段。
 - **WebUI 安全与预处理对齐** — 修复 `identity_refs` 任意本地 PNG 路径读取漏洞（默认仅允许 base64/data URL，可通过 `QZI_WEBUI_ALLOW_LOCAL_PATHS=1` 显式开启）；移除状态修改型 `GET /api/unload`（仅保留 `POST /api/unload`）；脱敏 500 响应；`WebUiConfig` 保留 `memory_profile`；下载器支持 HTTP `416` 自动清空残片重下；DWPose 修复 RGB→BGR、无人返回黑图并补齐手部/面部关键点。
 
 0.3.x 引入了完整 Qwen3-VL 视觉塔（身份参考）、真正的低显存逐块换入换出与 Z-Image 逐组件覆盖。
