@@ -273,6 +273,100 @@ public sealed record Qwen21IdentityRefOptions : QwenImageOptions
 }
 
 /// <summary>
+/// Qwen-Image 2.1 Fun ControlNet-Union request
+/// (PAI/Qwen-Image-2.1-Fun-Controlnet-Union; VACE-style 129-channel
+/// conditioning: control latent 64 | keep mask 1 | inpaint latent 64).
+/// Derived from <see cref="QwenImageOptions"/> because the embedded native
+/// request is the ordinary t2i request: tier, steps, guidance and LoRA rules
+/// are identical to text-to-image, and ControlNet + LoRA composes through
+/// <see cref="QwenImageOptions.Lora"/> with no separate entry point.
+/// </summary>
+/// <remarks>
+/// At least one of <see cref="ControlImage"/> / <see cref="InpaintImage"/> is
+/// required; <see cref="Mask"/> requires <see cref="InpaintImage"/> (white
+/// pixels are repainted from the prompt, black pixels keep the inpaint
+/// source). <see cref="ControlType"/> is descriptive metadata only: this
+/// wrapper does NOT run an edge / pose / depth estimator. The hint weight
+/// <see cref="ControlScale"/> is applied to both CFG passes by the engine.
+/// </remarks>
+public sealed record Qwen21ControlOptions : QwenImageOptions
+{
+    /// <summary>Canonical (lowercase) control types accepted by the engine.</summary>
+    private static readonly HashSet<string> CanonicalControlTypes = new(StringComparer.Ordinal)
+    {
+        "auto", "pose", "canny", "depth", "hed", "lineart", "mlsd", "scribble",
+        "grayscale", "raw"
+    };
+
+    /// <summary>
+    /// Optional planar RGB8 structure guide (Canny / Depth / HED / Lineart /
+    /// MLSD / Pose / Scribble / Grayscale, or any RGB guide), cover-fitted to
+    /// the output canvas.
+    /// </summary>
+    public QziRasterImage? ControlImage { get; init; }
+
+    /// <summary>
+    /// Descriptive control type: <c>null</c> or one of <c>auto</c>, <c>pose</c>,
+    /// <c>canny</c>, <c>depth</c>, <c>hed</c>, <c>lineart</c>, <c>mlsd</c>,
+    /// <c>scribble</c>, <c>grayscale</c>, <c>raw</c> (case-insensitive).
+    /// </summary>
+    public string? ControlType { get; init; }
+
+    /// <summary>
+    /// Hint weight: 1.0 is the published full strength. <c>0</c> is the ABI
+    /// sentinel for the engine default (1.0); any other value must be finite
+    /// and lie in 0.05..2.0.
+    /// </summary>
+    public float ControlScale { get; init; }
+
+    /// <summary>
+    /// Optional planar RGB8 inpaint source. The region the mask marks as
+    /// repaint is zeroed before VAE encoding; without <see cref="Mask"/> the
+    /// whole source is encoded.
+    /// </summary>
+    public QziRasterImage? InpaintImage { get; init; }
+
+    /// <summary>
+    /// Optional single-channel 8-bit mask. WHITE (255) pixels are REPAINTED
+    /// from the prompt, BLACK (0) pixels KEEP the inpaint source. Requires
+    /// <see cref="InpaintImage"/>; cover-fitted independently to the canvas.
+    /// </summary>
+    public QziRasterImage? Mask { get; init; }
+
+    /// <summary>Reserved for the C ABI; must be 0.</summary>
+    public uint Flags { get; init; }
+
+    /// <summary>
+    /// The lowercase canonical control type actually sent to the engine, or
+    /// <c>null</c> when <see cref="ControlType"/> is absent. Validation rejects
+    /// unknown values before the request is built.
+    /// </summary>
+    public string? EffectiveControlType => NormalizeControlType(ControlType);
+
+    /// <summary>
+    /// The effective hint weight (1.0 when <see cref="ControlScale"/> is the
+    /// 0 sentinel). The client still sends the raw sentinel across the ABI so
+    /// the C and .NET views normalise identically.
+    /// </summary>
+    public float EffectiveControlScale => ControlScale == 0.0f ? 1.0f : ControlScale;
+
+    /// <summary>
+    /// Normalises a control type to its lowercase canonical form. Returns
+    /// <c>null</c> for a null / blank value; an unknown non-blank value is
+    /// returned lowercased so that <see cref="IsValidControlType"/> can reject it.
+    /// </summary>
+    internal static string? NormalizeControlType(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// True when a <see cref="NormalizeControlType"/> result is accepted by the
+    /// C ABI (<c>null</c> or a canonical control type).
+    /// </summary>
+    internal static bool IsValidControlType(string? normalized)
+        => normalized is null || CanonicalControlTypes.Contains(normalized);
+}
+
+/// <summary>
 /// Z-Image (Turbo / Nunchaku) request. Turbo runs a fixed 8-step schedule with
 /// no CFG branch, so there are no steps, guidance or negative-prompt fields.
 /// </summary>

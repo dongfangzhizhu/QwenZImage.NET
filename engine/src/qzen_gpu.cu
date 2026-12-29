@@ -6559,6 +6559,38 @@ int qzen_gpu_add_scaled_f32(qzen_gpu *gpu, qzen_gpu_tensor *output,
     return qzen_cuda_check(gpu, cudaGetLastError(), "qzen_add_scaled_f32");
 }
 
+struct qzen_add_bf16_scaled_args {
+    uint32_t elements;
+    float scale;
+};
+
+__global__ static void qzen_add_bf16_scaled_f32_kernel(
+    float *residual, const uint16_t *hint, qzen_add_bf16_scaled_args args) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= args.elements) return;
+    residual[index] += qzen_bf16_bits_to_f32(hint[index]) * args.scale;
+}
+
+int qzen_gpu_add_bf16_scaled_f32(qzen_gpu *gpu, qzen_gpu_tensor *residual_f32,
+                                 const qzen_gpu_tensor *hint_bf16,
+                                 float scale, uint32_t elements) {
+    if (!gpu || !residual_f32 || !hint_bf16 ||
+        residual_f32->dtype != QZEN_GPU_F32 ||
+        hint_bf16->dtype != QZEN_GPU_BF16 ||
+        residual_f32->elements < elements || hint_bf16->elements < elements ||
+        !elements)
+        return qzen_gpu_fail(gpu, "invalid add-bf16-scaled request");
+    qzen_add_bf16_scaled_args args = {elements, scale};
+    unsigned threads = 256;
+    unsigned blocks =
+        (unsigned)(((size_t)elements + threads - 1) / threads);
+    qzen_add_bf16_scaled_f32_kernel<<<blocks, threads, 0, gpu->stream>>>(
+        (float *)residual_f32->device, (const uint16_t *)hint_bf16->device,
+        args);
+    gpu->stats.direct_dispatches++;
+    return qzen_cuda_check(gpu, cudaGetLastError(), "qzen_add_bf16_scaled_f32");
+}
+
 struct qzen_clip_args {
     uint32_t elements;
     float minimum;

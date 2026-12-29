@@ -50,6 +50,15 @@ public sealed class QziClientOptions
     public string? ZImageControlDirectory { get; init; }
 
     /// <summary>
+    /// Path (file or directory) holding the Qwen-Image 2.1 Fun ControlNet-Union
+    /// weights (<c>Qwen-Image-2.1-Fun-Controlnet-Union.safetensors</c>). The C
+    /// ABI has no field for it, so the client scopes <c>QZI_QWEN21_CONTROL_DIR</c>
+    /// around engine creation for the native backend. Code-level values win over
+    /// the config file; the variable is restored afterwards, so clients can differ.
+    /// </summary>
+    public string? Qwen21ControlDirectory { get; init; }
+
+    /// <summary>
     /// Per-component Z-Image DiT override (file or directory, any supported format).
     /// Scoped as <c>QZI_ZIMAGE_DIT_DIR</c> around engine creation.
     /// </summary>

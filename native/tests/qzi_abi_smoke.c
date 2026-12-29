@@ -1449,6 +1449,302 @@ static void check_inpaint_lora_generation(qzi_engine *engine,
     qzi_image_release(engine, &w);
 }
 
+/* Qwen-Image 2.1 ControlNet-Union is the NINTH additive ABI v1 increment.
+ * Validation runs in qzi.c before any backend call, so all cases work on the
+ * real CUDA build without weights. Returns the number of rejected requests. */
+#define EXPECT_Q21_CONTROL_INVALID(call, label) do {                   \
+    if ((call) != QZI_ERR_INVALID_ARGUMENT) {                          \
+        fprintf(stderr, "FAIL: qwen21 control validation %s (%s)\n",   \
+                label, error[0] ? error : "no error");                 \
+        failures++;                                                    \
+    }                                                                  \
+    rejected++;                                                        \
+} while (0)
+
+static int check_qwen21_control_validation(qzi_engine *engine,
+                                           const qzi_qwen21_request *base,
+                                           char *error, size_t error_cap)
+{
+    static uint8_t rgb[3 * 64 * 64];
+    static uint8_t inpaint[3 * 64 * 64];
+    static uint8_t mask[64 * 64];
+    static char long_type[64];
+    qzi_qwen21_control_request c;
+    qzi_image image;
+    int rejected = 0;
+
+    memset(&image, 0, sizeof(image));
+    memset(rgb, 0x22, sizeof(rgb));
+    memset(inpaint, 0x44, sizeof(inpaint));
+    memset(mask, 255, sizeof(mask));
+    memset(long_type, 'x', sizeof(long_type) - 1);
+    long_type[sizeof(long_type) - 1] = '\0';
+    memset(&c, 0, sizeof(c));
+    c.base = *base;
+    c.control_rgb = rgb;
+    c.control_width = 64;
+    c.control_height = 64;
+    c.control_type = "pose";
+    c.control_scale = 0.0f;
+
+    /* Neither image: the request has nothing to condition on. */
+    c.control_rgb = NULL;
+    c.control_width = 0;
+    c.control_height = 0;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "control or inpaint image required");
+
+    /* NULL image with non-zero dimensions is a caller bug, not "absent". */
+    c.control_width = 64;
+    c.control_height = 64;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "control dimensions without image");
+    c.control_rgb = rgb;
+    c.control_width = 0;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "control width zero");
+    c.control_width = 4097;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "control side bound");
+    c.control_width = 4096;
+    c.control_height = 4096;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "control pixel budget");
+    c.control_width = 64;
+    c.control_height = 64;
+
+    /* Mask geometry and the mask -> inpaint dependency. */
+    c.mask = mask;
+    c.mask_width = 0;
+    c.mask_height = 0;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "mask width zero");
+    c.mask_width = 64;
+    c.mask_height = 64;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "mask requires inpaint image");
+    c.inpaint_rgb = inpaint;
+    c.inpaint_width = 0;
+    c.inpaint_height = 64;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "inpaint width zero");
+    c.inpaint_width = 64;
+    c.mask_width = 4097;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "mask side bound");
+    c.mask_width = 4096;
+    c.mask_height = 4096;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "mask pixel budget");
+    c.mask_width = 64;
+    c.mask_height = 64;
+
+    /* Control type vocabulary. */
+    c.control_type = "hog";
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "unknown control type");
+    c.control_type = long_type;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "overlong control type");
+    c.control_type = "pose";
+
+    /* Scale bounds and NaN. */
+    c.control_scale = 0.01f;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "scale lower bound");
+    c.control_scale = 2.1f;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "scale upper bound");
+    {
+        uint32_t nan_bits = 0x7fc00000u;
+        memcpy(&c.control_scale, &nan_bits, sizeof(nan_bits));
+    }
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "non-finite scale");
+    c.control_scale = 0.0f;
+
+    c.flags = 1;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "reserved flags");
+    c.flags = 0;
+    c.base.width = 100;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, &c, NULL, &image, error, error_cap),
+        "embedded base validation");
+    c.base.width = 64;
+    EXPECT_Q21_CONTROL_INVALID(
+        qzi_generate_qwen21_control(engine, NULL, NULL, &image, error, error_cap),
+        "NULL request");
+    return rejected;
+}
+
+#undef EXPECT_Q21_CONTROL_INVALID
+
+/* The deterministic backend hashes every control input into its PNG tag and
+ * reports one VAE-encode stage per supplied image. Ten successful generations
+ * (one plain t2i baseline + nine control), called only for `reference`. */
+static void check_qwen21_control_generation(qzi_engine *engine,
+                                            const qzi_qwen21_request *base,
+                                            char *error, size_t error_cap)
+{
+    static uint8_t rgb[3 * 64 * 64];
+    static uint8_t inpaint[3 * 64 * 64];
+    static uint8_t mask[64 * 64];
+    qzi_qwen21_control_request c;
+    qzi_callbacks callbacks;
+    qzi_image p, x, y, z, w, v, u, t, s, r;
+    qzi_status status;
+
+    memset(&p, 0, sizeof(p)); memset(&x, 0, sizeof(x));
+    memset(&y, 0, sizeof(y)); memset(&z, 0, sizeof(z));
+    memset(&w, 0, sizeof(w)); memset(&v, 0, sizeof(v));
+    memset(&u, 0, sizeof(u)); memset(&t, 0, sizeof(t));
+    memset(&s, 0, sizeof(s)); memset(&r, 0, sizeof(r));
+    memset(&callbacks, 0, sizeof(callbacks));
+    memset(rgb, 0x22, sizeof(rgb));
+    memset(inpaint, 0x44, sizeof(inpaint));
+    memset(mask, 255, sizeof(mask));
+    memset(&c, 0, sizeof(c));
+    c.base = *base;
+    c.control_rgb = rgb;
+    c.control_width = 64;
+    c.control_height = 64;
+    c.control_type = "pose";
+    c.control_scale = 0.0f;   /* ABI default -> effective 1.0 */
+    callbacks.progress = on_progress;
+
+    status = qzi_generate_qwen21(engine, base, NULL, &p, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control baseline t2i generate");
+
+    image_encode_seen = 0;
+    model_load_seen = 0;
+    status = qzi_generate_qwen21_control(engine, &c, &callbacks, &x, error,
+                                         error_cap);
+    CHECK(status == QZI_OK, "qwen21 control generate");
+    if (status != QZI_OK) fprintf(stderr, "  qwen21 control error: %s\n", error);
+    CHECK(is_png(&x), "qwen21 control png signature");
+    CHECK(x.width == 64 && x.height == 64, "qwen21 control dimensions");
+    CHECK(status != QZI_OK ||
+          (p.size == x.size && memcmp(p.data, x.data, p.size) != 0),
+          "qwen21 control differs from plain t2i");
+    CHECK(image_encode_seen == 2, "qwen21 control reports image encode phase");
+    CHECK(model_load_seen == 1, "qwen21 control pack switch emits model load phase");
+
+    c.control_type = "PoSe";
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &y, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control uppercase type");
+    CHECK(status != QZI_OK ||
+          (x.size == y.size && memcmp(x.data, y.data, x.size) == 0),
+          "qwen21 control type is case-insensitive");
+
+    memset(rgb, 0x99, sizeof(rgb));
+    c.control_type = "pose";
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &z, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control different image");
+    CHECK(status != QZI_OK ||
+          (x.size == z.size && memcmp(x.data, z.data, x.size) != 0),
+          "qwen21 control image changes output bytes");
+
+    c.control_scale = 1.25f;
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &w, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control scale");
+    CHECK(status != QZI_OK ||
+          (z.size == w.size && memcmp(z.data, w.data, z.size) != 0),
+          "qwen21 control scale changes output bytes");
+
+    c.control_type = "canny";
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &v, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control type");
+    CHECK(status != QZI_OK ||
+          (w.size == v.size && memcmp(w.data, v.data, w.size) != 0),
+          "qwen21 control type changes output bytes");
+
+    /* Control + inpaint source + mask: two VAE encodes, no second pack load. */
+    c.control_type = "pose";
+    c.control_scale = 1.0f;
+    c.inpaint_rgb = inpaint;
+    c.inpaint_width = 64;
+    c.inpaint_height = 64;
+    c.mask = mask;
+    c.mask_width = 64;
+    c.mask_height = 64;
+    image_encode_seen = 0;
+    model_load_seen = 0;
+    status = qzi_generate_qwen21_control(engine, &c, &callbacks, &u, error,
+                                         error_cap);
+    CHECK(status == QZI_OK, "qwen21 control inpaint generate");
+    if (status != QZI_OK) fprintf(stderr, "  qwen21 inpaint error: %s\n", error);
+    CHECK(status != QZI_OK ||
+          (v.size == u.size && memcmp(v.data, u.data, v.size) != 0),
+          "qwen21 inpaint source changes output bytes");
+    CHECK(image_encode_seen == 4,
+          "qwen21 control inpaint reports two VAE encode stages");
+    CHECK(model_load_seen == 0,
+          "qwen21 control inpaint reuses the resident control pack");
+
+    memset(mask, 0, sizeof(mask));
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &t, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control mask content generate");
+    CHECK(status != QZI_OK ||
+          (u.size == t.size && memcmp(u.data, t.data, u.size) != 0),
+          "qwen21 control mask content changes output bytes");
+
+    memset(mask, 255, sizeof(mask));
+    status = qzi_generate_qwen21_control(engine, &c, NULL, &s, error, error_cap);
+    CHECK(status == QZI_OK, "qwen21 control repeat generate");
+    CHECK(status != QZI_OK ||
+          (u.size == s.size && memcmp(u.data, s.data, u.size) == 0),
+          "identical qwen21 control request is byte-identical");
+
+    /* The base DiT LoRA field applies to control requests too. */
+    memset(&c, 0, sizeof(c));
+    c.base = *base;
+    c.base.lora = "dmd2.safetensors";
+    c.base.lora_scale = 1.0f;
+    c.control_rgb = rgb;
+    c.control_width = 64;
+    c.control_height = 64;
+    c.control_type = "pose";
+    c.control_scale = 1.0f;
+    memset(rgb, 0x22, sizeof(rgb));
+    model_load_seen = 0;
+    status = qzi_generate_qwen21_control(engine, &c, &callbacks, &r, error,
+                                         error_cap);
+    CHECK(status == QZI_OK, "qwen21 control + lora generate");
+    CHECK(status != QZI_OK ||
+          (x.size == r.size && memcmp(x.data, r.data, x.size) != 0),
+          "qwen21 control + lora differs from plain control");
+    CHECK(model_load_seen == 1,
+          "qwen21 control adapter switch emits model load phase");
+
+    qzi_image_release(engine, &p);
+    qzi_image_release(engine, &x);
+    qzi_image_release(engine, &y);
+    qzi_image_release(engine, &z);
+    qzi_image_release(engine, &w);
+    qzi_image_release(engine, &v);
+    qzi_image_release(engine, &u);
+    qzi_image_release(engine, &t);
+    qzi_image_release(engine, &s);
+    qzi_image_release(engine, &r);
+}
+
 /* A backend built against the pre-edit qzi_backend.h has no edit slot.
  * Registering one must keep text-to-image intact, and the additive edit entry
  * point must answer QZI_ERR_UNSUPPORTED instead of calling a NULL pointer.
@@ -1511,6 +1807,7 @@ static void check_legacy_backend(const qzi_engine_config *config,
     qzi_backend legacy;
     qzi_qwen21_edit_request e;
     qzi_qwen21_edit_ex_request x;
+    qzi_qwen21_control_request qc;
     qzi_zimage_control_request c;
     qzi_zimage_inpaint_request p;
     qzi_qwen21_identity_ref_request id;
@@ -1526,6 +1823,7 @@ static void check_legacy_backend(const qzi_engine_config *config,
     memset(&legacy, 0, sizeof(legacy));
     memset(&e, 0, sizeof(e));
     memset(&x, 0, sizeof(x));
+    memset(&qc, 0, sizeof(qc));
     memset(&c, 0, sizeof(c));
     memset(&p, 0, sizeof(p));
     memset(&id, 0, sizeof(id));
@@ -1569,6 +1867,12 @@ static void check_legacy_backend(const qzi_engine_config *config,
     id.reference_count = 1;
     id.identity_ref_weight = 70.0f;
     id.reference_encode_max_side = 768u;
+    qc.base = *base;
+    qc.control_rgb = rgb;
+    qc.control_width = 64;
+    qc.control_height = 64;
+    qc.control_type = "pose";
+    qc.control_scale = 1.0f;
     legacy.abi_version = QZI_ABI_VERSION;
     legacy.name = "legacy-v1";
     legacy.init = legacy_init;
@@ -1578,9 +1882,9 @@ static void check_legacy_backend(const qzi_engine_config *config,
     legacy.health = legacy_health;
     legacy.unload = legacy_unload;
     legacy.release_image = legacy_release;
-    /* All nine additive slots stay NULL: a backend compiled before the
-     * low-VRAM / Z-Image LoRA / ControlNet+LoRA increments must still load
-     * and answer UNSUPPORTED. */
+    /* All ten additive slots stay NULL: a backend compiled before the
+     * low-VRAM / Z-Image LoRA / ControlNet+LoRA / Qwen-Image 2.1 ControlNet
+     * increments must still load and answer UNSUPPORTED. */
     legacy.generate_qwen21_edit = NULL;
     legacy.generate_zimage_control = NULL;
     legacy.generate_qwen21_edit_ex = NULL;
@@ -1590,6 +1894,7 @@ static void check_legacy_backend(const qzi_engine_config *config,
     legacy.generate_zimage_lora = NULL;
     legacy.generate_zimage_control_lora = NULL;
     legacy.generate_zimage_inpaint_lora = NULL;
+    legacy.generate_qwen21_control = NULL;
 
     CHECK(qzi_register_backend(&legacy) == QZI_OK, "register legacy backend");
     status = qzi_engine_create(config, &engine, error, cap);
@@ -1630,6 +1935,9 @@ static void check_legacy_backend(const qzi_engine_config *config,
         CHECK(qzi_generate_zimage_inpaint_lora(engine, &pl, NULL, &image,
                                                error, cap) == QZI_ERR_UNSUPPORTED,
               "legacy backend rejects Z-Image inpaint + LoRA");
+        CHECK(qzi_generate_qwen21_control(engine, &qc, NULL, &image,
+                                          error, cap) == QZI_ERR_UNSUPPORTED,
+              "legacy backend rejects Qwen-Image 2.1 ControlNet");
         qzi_engine_destroy(engine);
     }
     CHECK(qzi_register_backend(NULL) == QZI_OK, "restore default backend");
@@ -1715,7 +2023,9 @@ int main(void)
           "Z-Image LoRA feature advertised");
     CHECK((qzi_abi_features() & QZI_FEATURE_ZIMAGE_LORA_CONTROL) != 0,
           "Z-Image ControlNet/inpaint + LoRA feature advertised");
-    CHECK(qzi_abi_features() == 0xFFu, "feature mask is 0xFF");
+    CHECK((qzi_abi_features() & QZI_FEATURE_QWEN21_CONTROL) != 0,
+          "Qwen-Image 2.1 ControlNet feature advertised");
+    CHECK(qzi_abi_features() == 0x1FFu, "feature mask is 0x1FF");
     CHECK(qzi_qwen21_edit_layout() == sizeof(qzi_qwen21_edit_request),
           "edit request layout size");
     CHECK(qzi_zimage_control_layout() == sizeof(qzi_zimage_control_request),
@@ -1734,6 +2044,8 @@ int main(void)
           "Z-Image ControlNet + LoRA request layout size");
     CHECK(qzi_zimage_inpaint_lora_layout() == sizeof(qzi_zimage_inpaint_lora_request),
           "Z-Image inpaint + LoRA request layout size");
+    CHECK(qzi_qwen21_control_layout() == sizeof(qzi_qwen21_control_request),
+          "Qwen-Image 2.1 ControlNet request layout size");
     CHECK(strcmp(qzi_status_text(QZI_ERR_BUSY),
                  "a generation owns the device") == 0, "status text");
     CHECK(qzi_abi_layout(sizes, QZI_LAYOUT_SLOTS) == QZI_OK, "abi layout");
@@ -1846,6 +2158,7 @@ int main(void)
         check_edit_generation(engine, &qwen, error, sizeof(error));
         check_edit_ex_generation(engine, &qwen, error, sizeof(error));
         check_identity_ref_generation(engine, &qwen, error, sizeof(error));
+        check_qwen21_control_generation(engine, &qwen, error, sizeof(error));
     } else {
         printf("qzi_abi_smoke: generation skipped (real backend needs model "
                "weights configured in QwenZImage.config.json)\n");
@@ -1891,6 +2204,8 @@ int main(void)
                                                sizeof(error));
     extra_rejected += check_identity_ref_validation(engine, &qwen, error,
                                                     sizeof(error));
+    extra_rejected += check_qwen21_control_validation(engine, &qwen, error,
+                                                      sizeof(error));
 
     CHECK(qzi_engine_health(engine, &health, error, sizeof(error)) == QZI_OK,
           "health");
@@ -1898,12 +2213,13 @@ int main(void)
         /* 2 baseline + 2 LoRA + 1 zimage + 5 Z-Image LoRA + 6 control
          * (1 plain t2i + 5 control) + 5 inpaint (1 plain control + 4 inpaint)
          * + 5 control+LoRA + 5 inpaint+LoRA
-         * + 3 image-edit + 4 advanced-edit + 6 identity-ref generations. */
-        CHECK(health.served == 44, "served counter");
+         * + 3 image-edit + 4 advanced-edit + 6 identity-ref
+         * + 10 qwen21 control (1 plain t2i + 9 control) generations. */
+        CHECK(health.served == 54, "served counter");
         CHECK(health.rejected == 2 + extra_rejected, "rejected counter");
         CHECK(health.reference_backend == 1, "reference backend flag");
-        /* The last four generations are qwen21 advanced edits, so the resident
-         * model is QWEN21 (not ZIMAGE from the earlier zimage job). */
+        /* The last generations are Qwen-Image 2.1 (edit / identity /
+         * ControlNet), so the resident model is QWEN21, not ZIMAGE. */
         CHECK(health.resident_model == QZI_MODEL_QWEN21, "resident model");
     } else {
         CHECK(health.served == 0, "served counter");

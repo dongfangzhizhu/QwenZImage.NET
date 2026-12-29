@@ -23,6 +23,9 @@ qzi_status  qzi_validate_qwen21_edit_ex(const qzi_qwen21_edit_ex_request *reques
 qzi_status  qzi_validate_qwen21_identity_ref(
                                     const qzi_qwen21_identity_ref_request *request,
                                     char *error, size_t error_cap);
+qzi_status  qzi_validate_qwen21_control(
+                                    const qzi_qwen21_control_request *request,
+                                    char *error, size_t error_cap);
 qzi_status  qzi_validate_zimage(const qzi_zimage_request *request,
                                 char *error, size_t error_cap);
 qzi_status  qzi_validate_zimage_control(const qzi_zimage_control_request *request,

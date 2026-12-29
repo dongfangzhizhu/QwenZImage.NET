@@ -293,6 +293,12 @@ int qzen_gpu_add_scaled_f32(qzen_gpu *gpu, qzen_gpu_tensor *output,
                           const qzen_gpu_tensor *left,
                           const qzen_gpu_tensor *right, float left_scale,
                           float right_scale, uint32_t elements);
+/* residual_f32[i] += bf16_to_f32(hint_bf16[i]) * scale. In-place update of
+ * the F32 residual carrier: the Qwen-Image 2.1 ControlNet hint injection
+ * (hidden = hidden + hints[k] * control_context_scale) on the device path. */
+int qzen_gpu_add_bf16_scaled_f32(qzen_gpu *gpu, qzen_gpu_tensor *residual_f32,
+                                 const qzen_gpu_tensor *hint_bf16,
+                                 float scale, uint32_t elements);
 int qzen_gpu_alias_free_snake_f32(
                           qzen_gpu *gpu, qzen_gpu_tensor *output,
                           const qzen_gpu_tensor *input,

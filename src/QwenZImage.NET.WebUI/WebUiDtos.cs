@@ -110,6 +110,15 @@ public sealed class GenerateRequest
 
     /// <summary>Control context scale. 0 uses the engine default 0.65, else 0.05..2.0.</summary>
     public float? ControlScale { get; set; }
+
+    /// <summary>
+    /// Qwen-Image 2.1 Fun ControlNet-Union only: optional base64 PNG (or data
+    /// URL) carrying the inpaint source image. The region the mask marks as
+    /// repaint is zeroed before VAE encoding; without <see cref="MaskImage"/>
+    /// the whole source is encoded. Requires <see cref="ControlImage"/> or the
+    /// <c>qwen21-control</c> model alias.
+    /// </summary>
+    public string? InpaintImage { get; set; }
 }
 
 /// <summary>
@@ -259,6 +268,11 @@ public sealed class JobDto
             // control image, so it keeps the ControlNet badges as well.
             ZImageInpaintOptions inpaint => (true, inpaint.ControlImage is not null),
             ZImageControlOptions control => (true, control.ControlImage is not null),
+            // Qwen-Image 2.1 Fun ControlNet-Union: either the control guide or
+            // the inpaint source satisfies the native "at least one" rule.
+            Qwen21ControlOptions qwenControl =>
+                (true, qwenControl.ControlImage is not null ||
+                       qwenControl.InpaintImage is not null),
             _ => (false, false)
         };
 

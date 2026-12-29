@@ -108,6 +108,9 @@ app.MapGet("/api/health", (WebUiRuntime rt) =>
     bool zimageLoraControl = false;
     try { zimageLoraControl = rt.Engine?.SupportsZImageLoraControl == true; }
     catch (Exception ex) { app.Logger.LogDebug(ex, "Could not probe Z-Image ControlNet + LoRA capability"); }
+    bool qwen21Control = false;
+    try { qwen21Control = rt.Engine?.SupportsQwen21Control == true; }
+    catch (Exception ex) { app.Logger.LogDebug(ex, "Could not probe Qwen-Image 2.1 ControlNet capability"); }
 
     if (ok)
     {
@@ -158,6 +161,7 @@ app.MapGet("/api/health", (WebUiRuntime rt) =>
         supports_low_vram = lowVram,
         supports_zimage_lora = zimageLora,
         supports_zimage_lora_control = zimageLoraControl,
+        supports_qwen21_control = qwen21Control,
         preprocessing = rt.Preprocessor.Describe(),
         uptime_s = (DateTimeOffset.UtcNow - rt.StartedAt).TotalSeconds,
         engine
@@ -413,7 +417,8 @@ app.MapPost("/api/jobs", async (HttpContext context, WebUiRuntime rt) =>
             rt.Engine?.SupportsInpaint == true,
             rt.Engine?.SupportsIdentityReference == true,
             rt.Engine?.SupportsZImageLora == true,
-            rt.Engine?.SupportsZImageLoraControl == true);
+            rt.Engine?.SupportsZImageLoraControl == true,
+            rt.Engine?.SupportsQwen21Control == true);
         if (capabilityError is not null) return BadRequest(capabilityError);
         job = rt.Queue.Submit(options);
     }

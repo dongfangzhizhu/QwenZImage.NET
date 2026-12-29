@@ -23,6 +23,8 @@
 typedef struct qzen_config {
     char qwen21_dir[QZEN_CONFIG_PATH_MAX];
     char qwen21_lora_dir[QZEN_CONFIG_PATH_MAX];
+    /* Qwen-Image 2.1 Fun ControlNet-Union checkpoint (file or directory). */
+    char qwen21_control_dir[QZEN_CONFIG_PATH_MAX];
     char zimage_dir[QZEN_CONFIG_PATH_MAX];
     char zimage_nunchaku_dir[QZEN_CONFIG_PATH_MAX];
     /* Optional per-component Z-Image overrides (file or directory). When empty,

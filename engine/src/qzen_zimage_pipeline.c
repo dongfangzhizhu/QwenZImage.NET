@@ -1194,48 +1194,32 @@ static int zpipe_control_hints_compute(const qzen_zimage_pipeline *pipe,
         zpipe_control_add(x_nr, hints->noise[index], x_count, context_scale);
     }
 
-    /* v2.x "finish processing" pass: advance the hint state through all
-     * control layers on the image section before the main layers run. */
+    /* Main-phase hints: Union 2.1 (dedicated control_noise_refiner) passes the
+     * refined control state `c` directly into control_layers[0..14] over the
+     * IMAGE tokens only (`seq_x`), matching ComfyUI's ZImageControlPatch
+     * (nodes_model_patch.py: forward_control_block receives image tokens `c`
+     * and `x_nr`, and injects hints into `img[:, :seq_x]` only, leaving
+     * caption tokens untouched). There is NO extra 15-layer pass before the
+     * main phase (that was only the Union 2.0 `broken=True` workaround). */
     for (uint32_t j = 0; j < layers; j++) {
         const qzen_zimage_linear *before =
             qzen_zimage_control_before_proj(control, 0, j);
         if (before) {
             zpipe_control_proj(before, c, seq_x, scratch);
-            zpipe_control_add(c, x_init, x_count, 1.0f);
+            zpipe_control_add(c, x_nr, x_count, 1.0f);
         }
         if (!zpipe_control_block(pipe, qzen_zimage_control_layer(control, j),
                                  ctrl_gpu, c, seq_x, prep->adaln,
                                  prep->rope_cos, prep->rope_sin,
                                  error, error_size))
             goto fail;
-    }
-
-    /* Main-phase hints: [control context | refined caption] over the unified
-     * sequence, with the noise-refined image + caption as the `x` added by
-     * control_layers.0. Every layer produces one skip for main layer 2*j. */
-    memcpy(c + x_count, cap_buf, (size_t)seq_cap * dim * sizeof(float));
-    memcpy(x_unified, x_nr, x_count * sizeof(float));
-    memcpy(x_unified + x_count, cap_buf,
-           (size_t)seq_cap * dim * sizeof(float));
-    for (uint32_t j = 0; j < layers; j++) {
-        const qzen_zimage_linear *before =
-            qzen_zimage_control_before_proj(control, 0, j);
-        if (before) {
-            zpipe_control_proj(before, c, seq, scratch);
-            zpipe_control_add(c, x_unified, full_count, 1.0f);
-        }
-        if (!zpipe_control_block(pipe, qzen_zimage_control_layer(control, j),
-                                 ctrl_gpu, c, seq, prep->adaln,
-                                 prep->rope_cos, prep->rope_sin,
-                                 error, error_size))
-            goto fail;
-        float *skip = malloc(full_count * sizeof(float));
+        float *skip = malloc(x_count * sizeof(float));
         if (!skip) {
             zpipe_fail(error, error_size, "cannot allocate ControlNet layer hint");
             goto fail;
         }
         qzen_zimage_linear_forward(
-            qzen_zimage_control_after_proj(control, 0, j), c, seq, skip);
+            qzen_zimage_control_after_proj(control, 0, j), c, seq_x, skip);
         hints->main[j] = skip;
     }
 
@@ -1346,7 +1330,7 @@ static const float *zpipe_hint_for(const zpipe_control_hints *hints,
         if ((index & 1u) != 0u) return NULL;
         uint32_t j = index / 2u;
         if (j >= hints->layers || !hints->main[j]) return NULL;
-        *count = (size_t)hints->seq * hints->dim;
+        *count = (size_t)hints->seq_x * hints->dim;
         *scale = hints->scale;
         return hints->main[j];
     }

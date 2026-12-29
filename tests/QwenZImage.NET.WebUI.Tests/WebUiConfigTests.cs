@@ -79,12 +79,14 @@ public class WebUiConfigTests : IDisposable
         string path = Path.Combine(_dir, "with-loras.json");
         File.WriteAllText(path, """
             { "qwen21_lora_dir": "/webui/loras",
+              "qwen21_control_dir": "/webui/qwen21-control",
               "zimage_lora_dir": "/webui/zimage-loras",
               "zimage_nunchaku_dir": "/webui/svdq" }
             """);
 
         WebUiConfig config = WebUiConfig.FromEnvironment(_dir, ["--config", path]);
         Assert.Equal("/webui/loras", config.ClientOptions.Qwen21LoraDirectory);
+        Assert.Equal("/webui/qwen21-control", config.ClientOptions.Qwen21ControlDirectory);
         Assert.Equal("/webui/zimage-loras", config.ClientOptions.ZImageLoraDirectory);
         Assert.Equal("/webui/svdq", config.ClientOptions.ZImageNunchakuDirectory);
         Assert.Equal(path, config.ConfigPath);

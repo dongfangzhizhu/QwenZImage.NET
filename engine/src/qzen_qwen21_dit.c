@@ -851,6 +851,12 @@ int qzen_qwen21_forward(qzen_qwen21_model *model, const qzen_qwen21_request *req
         q21_layout_free(&layout);
         return 0;
     }
+    if (request->control_context && !model->gpu_ctx) {
+        snprintf(error, error_size,
+                 "Qwen-Image 2.1 ControlNet requires the device DiT (QWEN21_GPU=1)");
+        q21_layout_free(&layout);
+        return 0;
+    }
     if (model->gpu_ctx) {
         const size_t plane = (size_t)image_tokens * Q21_OUT_CHANNELS;
         /* The request latent is host F32 [64][height][width]; upload it once
@@ -1104,6 +1110,29 @@ typedef struct {
     qzen_gpu_tensor *norm_q, *norm_k; /* BF16 [128], uploaded verbatim */
 } q21_gpu_block;
 
+/* Qwen-Image 2.1 Fun ControlNet-Union (VACE-style): 16 BF16 control blocks
+ * injected at base layers 0,2,...,30 (control_layers in the model config) and
+ * a 129 -> 4096 control_img_in projection. Weights are stored BF16 in the
+ * released checkpoint, so unlike the INT8 base blocks they need no ConvRot
+ * rotation or activation quantisation. */
+#define Q21_CONTROL_BLOCKS 16
+#define Q21_CONTROL_LAYER_STEP 2
+#define Q21_CONTROL_IN_DIM 129
+
+typedef struct {
+    qzen_gpu_tensor *q, *k, *v, *out;     /* BF16 [4096][4096] */
+    qzen_gpu_tensor *gate, *proj;         /* BF16 [12288][4096] */
+    qzen_gpu_tensor *down;                /* BF16 [4096][12288] */
+    qzen_gpu_tensor *norm_q, *norm_k;     /* BF16 [128] */
+    qzen_gpu_tensor *before_w, *before_b; /* BF16 [4096][4096], [4096]; block 0 only */
+    qzen_gpu_tensor *after_w, *after_b;   /* BF16 [4096][4096], [4096] */
+} q21_gpu_control_block;
+
+typedef struct q21_gpu_control {
+    q21_gpu_control_block blocks[Q21_CONTROL_BLOCKS];
+    qzen_gpu_tensor *img_w, *img_b; /* BF16 [4096][129], [4096] */
+} q21_gpu_control;
+
 typedef struct q21_gpu_ctx {
     qzen_gpu *gpu;
     q21_gpu_block blocks[Q21_LAYERS];
@@ -1140,6 +1169,14 @@ typedef struct q21_gpu_ctx {
     int prefix_rows, ref_count;
     uint64_t layout_hash;
     int ref_heights[Q21_MAX_REFS], ref_widths[Q21_MAX_REFS];
+    /* Qwen-Image 2.1 Fun ControlNet-Union (qzen_qwen21_control_attach). The
+     * control scratch below is allocated only while a control request runs
+     * and released with the base scratch. */
+    q21_gpu_control *control;
+    qzen_gpu_tensor *control_carrier; /* F32 [tokens][4096], running stream c */
+    qzen_gpu_tensor *control_x;       /* F32 [tokens][4096], saved base joint */
+    qzen_gpu_tensor *control_ctx_f32; /* F32 [target_tokens][129] */
+    qzen_gpu_tensor *control_hints[Q21_CONTROL_BLOCKS]; /* BF16 [tokens][4096] */
 } q21_gpu;
 
 static void q21_gpu_tensor_free(qzen_gpu_tensor **tensor) {
@@ -1148,6 +1185,8 @@ static void q21_gpu_tensor_free(qzen_gpu_tensor **tensor) {
         *tensor = NULL;
     }
 }
+
+static void q21_gpu_control_release(q21_gpu *ctx);
 
 static void q21_gpu_scratch_release(q21_gpu *ctx) {
     q21_gpu_tensor_free(&ctx->normed);
@@ -1174,6 +1213,11 @@ static void q21_gpu_scratch_release(q21_gpu *ctx) {
     q21_gpu_tensor_free(&ctx->mod_table);
     q21_gpu_tensor_free(&ctx->final_table);
     q21_gpu_tensor_free(&ctx->carrier);
+    q21_gpu_tensor_free(&ctx->control_carrier);
+    q21_gpu_tensor_free(&ctx->control_x);
+    q21_gpu_tensor_free(&ctx->control_ctx_f32);
+    for (int k = 0; k < Q21_CONTROL_BLOCKS; k++)
+        q21_gpu_tensor_free(&ctx->control_hints[k]);
     ctx->tokens = 0;
 }
 
@@ -1201,6 +1245,7 @@ static void q21_gpu_free(q21_gpu *ctx) {
     q21_gpu_tensor_free(&ctx->img_in);
     q21_gpu_tensor_free(&ctx->proj_out);
     q21_gpu_tensor_free(&ctx->ones);
+    q21_gpu_control_release(ctx);
     q21_gpu_scratch_release(ctx);
     q21_gpu_tensor_free(&ctx->velocity[0]);
     q21_gpu_tensor_free(&ctx->velocity[1]);
@@ -1341,6 +1386,151 @@ static int q21_gpu_load_block(q21_gpu *ctx, qzen_st_header *header, int layer,
     if (norm_q) block->norm_q = norm_q;
     if (norm_k) block->norm_k = norm_k;
     return block->norm_q && block->norm_k;
+}
+
+/* ---- Qwen-Image 2.1 Fun ControlNet-Union weights ------------------------ */
+
+static void q21_gpu_control_block_free(q21_gpu_control_block *block) {
+    q21_gpu_tensor_free(&block->q);
+    q21_gpu_tensor_free(&block->k);
+    q21_gpu_tensor_free(&block->v);
+    q21_gpu_tensor_free(&block->out);
+    q21_gpu_tensor_free(&block->gate);
+    q21_gpu_tensor_free(&block->proj);
+    q21_gpu_tensor_free(&block->down);
+    q21_gpu_tensor_free(&block->norm_q);
+    q21_gpu_tensor_free(&block->norm_k);
+    q21_gpu_tensor_free(&block->before_w);
+    q21_gpu_tensor_free(&block->before_b);
+    q21_gpu_tensor_free(&block->after_w);
+    q21_gpu_tensor_free(&block->after_b);
+}
+
+static void q21_gpu_control_struct_free(q21_gpu_control *control) {
+    if (!control) return;
+    for (int k = 0; k < Q21_CONTROL_BLOCKS; k++)
+        q21_gpu_control_block_free(&control->blocks[k]);
+    q21_gpu_tensor_free(&control->img_w);
+    q21_gpu_tensor_free(&control->img_b);
+    free(control);
+}
+
+static void q21_gpu_control_release(q21_gpu *ctx) {
+    if (!ctx || !ctx->control) return;
+    q21_gpu_control_struct_free(ctx->control);
+    ctx->control = NULL;
+}
+
+static int q21_control_load_block(q21_gpu *ctx, qzen_st_header *header, int index,
+                                  q21_gpu_control_block *block, char *error,
+                                  size_t error_size) {
+    char name[192];
+    const uint64_t matrix[2] = {Q21_HIDDEN, Q21_HIDDEN};
+    const uint64_t gate[2] = {Q21_FFN, Q21_HIDDEN};
+    const uint64_t down[2] = {Q21_HIDDEN, Q21_FFN};
+    const uint64_t head[1] = {Q21_HEAD_DIM};
+    const uint64_t bias[1] = {Q21_HIDDEN};
+    struct {
+        const char *suffix;
+        int ndim;
+        const uint64_t *shape;
+        qzen_gpu_tensor **slot;
+    } tensors[] = {
+        {"attn.to_q.weight", 2, matrix, &block->q},
+        {"attn.to_k.weight", 2, matrix, &block->k},
+        {"attn.to_v.weight", 2, matrix, &block->v},
+        {"attn.to_out.0.weight", 2, matrix, &block->out},
+        {"img_mlp.gate_layer.weight", 2, gate, &block->gate},
+        {"img_mlp.proj.weight", 2, gate, &block->proj},
+        {"img_mlp.out.weight", 2, down, &block->down},
+        {"attn.norm_q.weight", 1, head, &block->norm_q},
+        {"attn.norm_k.weight", 1, head, &block->norm_k},
+        {"after_proj.weight", 2, matrix, &block->after_w},
+        {"after_proj.bias", 1, bias, &block->after_b},
+    };
+    for (size_t i = 0; i < sizeof(tensors) / sizeof(tensors[0]); i++) {
+        snprintf(name, sizeof(name), "control_blocks.%d.%s", index,
+                 tensors[i].suffix);
+        *tensors[i].slot = q21_gpu_load_bf16(header, ctx->gpu, name,
+                                             tensors[i].ndim, tensors[i].shape,
+                                             error, error_size);
+        if (!*tensors[i].slot) return 0;
+    }
+    if (index == 0) {
+        snprintf(name, sizeof(name), "control_blocks.0.before_proj.weight");
+        block->before_w = q21_gpu_load_bf16(header, ctx->gpu, name, 2, matrix,
+                                            error, error_size);
+        if (!block->before_w) return 0;
+        snprintf(name, sizeof(name), "control_blocks.0.before_proj.bias");
+        block->before_b = q21_gpu_load_bf16(header, ctx->gpu, name, 1, bias,
+                                            error, error_size);
+        if (!block->before_b) return 0;
+    }
+    return 1;
+}
+
+int qzen_qwen21_control_attach(qzen_qwen21_model *model, const char *checkpoint,
+                               char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    q21_gpu *ctx = model ? model->gpu_ctx : NULL;
+    if (!ctx) {
+        snprintf(error, error_size,
+                 "the qwen21 ControlNet needs the device DiT (QWEN21_GPU=1)");
+        return 0;
+    }
+    if (ctx->stream_blocks) {
+        snprintf(error, error_size,
+                 "qwen21 ControlNet requires resident DiT blocks");
+        return 0;
+    }
+    if (!checkpoint || !*checkpoint) {
+        snprintf(error, error_size, "no qwen21 ControlNet checkpoint path");
+        return 0;
+    }
+    qzen_st_header header;
+    if (!qzen_st_read_header(checkpoint, &header, error, error_size)) return 0;
+    q21_gpu_control *control = calloc(1, sizeof(*control));
+    if (!control) {
+        qzen_st_free_header(&header);
+        snprintf(error, error_size,
+                 "out of memory for the qwen21 ControlNet weights");
+        return 0;
+    }
+    const uint64_t image[2] = {Q21_HIDDEN, Q21_CONTROL_IN_DIM};
+    const uint64_t bias[1] = {Q21_HIDDEN};
+    int ok = 1;
+    control->img_w = q21_gpu_load_bf16(&header, ctx->gpu,
+                                       "control_img_in.weight", 2, image,
+                                       error, error_size);
+    control->img_b = q21_gpu_load_bf16(&header, ctx->gpu,
+                                       "control_img_in.bias", 1, bias,
+                                       error, error_size);
+    if (!control->img_w || !control->img_b) ok = 0;
+    for (int k = 0; k < Q21_CONTROL_BLOCKS && ok; k++) {
+        if (!q21_control_load_block(ctx, &header, k, &control->blocks[k],
+                                    error, error_size))
+            ok = 0;
+    }
+    qzen_st_free_header(&header);
+    if (!ok) {
+        q21_gpu_control_struct_free(control);
+        if (!error[0])
+            snprintf(error, error_size,
+                     "qwen21 ControlNet weights are incomplete");
+        return 0;
+    }
+    /* Replace any previously attached control weights. */
+    q21_gpu_control_release(ctx);
+    ctx->control = control;
+    return 1;
+}
+
+void qzen_qwen21_control_detach(qzen_qwen21_model *model) {
+    if (model && model->gpu_ctx) q21_gpu_control_release(model->gpu_ctx);
+}
+
+int qzen_qwen21_control_ready(const qzen_qwen21_model *model) {
+    return model && model->gpu_ctx && model->gpu_ctx->control != NULL;
 }
 
 /* Cache the device scratch by full attention geometry, not just by token
@@ -1613,6 +1803,205 @@ static int q21_gpu_block_run(q21_gpu *ctx, const q21_gpu_block *block,
            "qwen ffn gate");
     q21_dump_f32_tensor("hidden2", carrier, (size_t)tokens * dim);
 #undef Q21_OP
+    return 1;
+}
+
+/* Allocate the ControlNet-only scratch (two F32 joint carriers, the 129-channel
+ * context staging and 16 BF16 hint tensors). Released with the base scratch
+ * whenever the attention geometry changes. */
+static int q21_gpu_control_scratch_prepare(q21_gpu *ctx, int tokens,
+                                           int target_tokens, char *error,
+                                           size_t error_size) {
+    if (ctx->control_carrier && ctx->control_x && ctx->control_ctx_f32 &&
+        ctx->control_hints[0])
+        return 1;
+    const size_t dim = (size_t)tokens * Q21_HIDDEN;
+    ctx->control_carrier = qzen_gpu_tensor_new_f32(ctx->gpu, dim);
+    ctx->control_x = qzen_gpu_tensor_new_f32(ctx->gpu, dim);
+    ctx->control_ctx_f32 = qzen_gpu_tensor_new_f32(
+        ctx->gpu, (size_t)target_tokens * Q21_CONTROL_IN_DIM);
+    for (int k = 0; k < Q21_CONTROL_BLOCKS; k++)
+        ctx->control_hints[k] = qzen_gpu_tensor_new_bf16(ctx->gpu, dim);
+    int ok = ctx->control_carrier && ctx->control_x && ctx->control_ctx_f32;
+    for (int k = 0; k < Q21_CONTROL_BLOCKS; k++)
+        if (!ctx->control_hints[k]) ok = 0;
+    if (!ok) {
+        q21_gpu_tensor_free(&ctx->control_carrier);
+        q21_gpu_tensor_free(&ctx->control_x);
+        q21_gpu_tensor_free(&ctx->control_ctx_f32);
+        for (int k = 0; k < Q21_CONTROL_BLOCKS; k++)
+            q21_gpu_tensor_free(&ctx->control_hints[k]);
+        snprintf(error, error_size,
+                 "out of GPU memory for the Qwen-Image 2.1 ControlNet scratch "
+                 "(%d tokens)", tokens);
+        return 0;
+    }
+    return 1;
+}
+
+/* One BF16 control block over the F32 control stream. Identical math to a base
+ * block (LayerNorm + adaLN from the shared modulation table, per-head RMSNorm,
+ * interleaved RoPE, causal text-prefix attention, SwiGLU) except the linears
+ * are plain BF16 GEMMs with no ConvRot rotation or INT8 quantisation. */
+static int q21_gpu_control_block_run(q21_gpu *ctx,
+                                     const q21_gpu_control_block *block,
+                                     int tokens, int prefix_rows, char *error,
+                                     size_t error_size) {
+    const int dim = Q21_HIDDEN;
+    const float eps = Q21_EPS;
+    const float scale = 1.0f / sqrtf((float)Q21_HEAD_DIM);
+#define Q21_COP(call, label)                                                   \
+    do {                                                                       \
+        if (!(call)) {                                                          \
+            snprintf(error, error_size, "%s failed: %s", label,                \
+                     qzen_gpu_error(ctx->gpu));                                   \
+            return 0;                                                           \
+        }                                                                       \
+    } while (0)
+    Q21_COP(qzen_gpu_layer_norm_adaln_f32in_bf16(
+                ctx->gpu, ctx->normed, ctx->control_carrier, ctx->ones,
+                ctx->mod_table, NULL, ctx->row_map, tokens, dim, 5, 4, 0, eps),
+            "qwen control attention LN+scale");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->q, ctx->normed, block->q, NULL,
+                                 tokens, dim, dim),
+            "qwen control to_q");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->k, ctx->normed, block->k, NULL,
+                                 tokens, dim, dim),
+            "qwen control to_k");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->v, ctx->normed, block->v, NULL,
+                                 tokens, dim, dim),
+            "qwen control to_v");
+    Q21_COP(qzen_gpu_head_rms_norm_bf16(ctx->gpu, ctx->q, block->norm_q, tokens,
+                                        Q21_HEADS, Q21_HEAD_DIM, eps),
+            "qwen control q head rms");
+    Q21_COP(qzen_gpu_head_rms_norm_bf16(ctx->gpu, ctx->k, block->norm_k, tokens,
+                                        Q21_HEADS, Q21_HEAD_DIM, eps),
+            "qwen control k head rms");
+    Q21_COP(qzen_gpu_qwen_rope_bf16(ctx->gpu, ctx->q, ctx->k, ctx->rope_cos,
+                                    ctx->rope_sin, tokens, Q21_HEADS,
+                                    Q21_HEAD_DIM),
+            "qwen control interleaved rope");
+    Q21_COP(qzen_gpu_sdpa_flash_bf16(ctx->gpu, ctx->attn, ctx->q, ctx->k,
+                                     ctx->v, tokens, tokens, Q21_HEADS,
+                                     Q21_HEAD_DIM, scale),
+            "qwen control joint attention");
+    if (prefix_rows > 0)
+        Q21_COP(qzen_gpu_prefix_causal_bf16(ctx->gpu, ctx->attn, ctx->q,
+                                            ctx->k, ctx->v, prefix_rows, tokens,
+                                            Q21_HEADS, Q21_HEAD_DIM, scale),
+                "qwen control causal prefix fixup");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->projected, ctx->attn,
+                                 block->out, NULL, tokens, dim, dim),
+            "qwen control to_out");
+    Q21_COP(qzen_gpu_gate_f32res_bf16(ctx->gpu, ctx->control_carrier,
+                                      ctx->projected, ctx->mod_table, NULL, 0,
+                                      ctx->row_map, tokens, dim, 5, 1),
+            "qwen control attention gate");
+    Q21_COP(qzen_gpu_layer_norm_adaln_f32in_bf16(
+                ctx->gpu, ctx->normed, ctx->control_carrier, ctx->ones,
+                ctx->mod_table, NULL, ctx->row_map, tokens, dim, 5, 4, 2, eps),
+            "qwen control ffn LN+scale");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->mlp1, ctx->normed, block->gate,
+                                 NULL, tokens, dim, Q21_FFN),
+            "qwen control mlp gate");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->mlp2, ctx->normed, block->proj,
+                                 NULL, tokens, dim, Q21_FFN),
+            "qwen control mlp proj");
+    Q21_COP(qzen_gpu_silu_mul_bf16(ctx->gpu, ctx->mlp_act, ctx->mlp1,
+                                   ctx->mlp2, (size_t)tokens * Q21_FFN),
+            "qwen control swiglu");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->projected, ctx->mlp_act,
+                                 block->down, NULL, tokens, Q21_FFN, dim),
+            "qwen control mlp out");
+    Q21_COP(qzen_gpu_gate_f32res_bf16(ctx->gpu, ctx->control_carrier,
+                                      ctx->projected, ctx->mod_table, NULL, 0,
+                                      ctx->row_map, tokens, dim, 5, 3),
+            "qwen control ffn gate");
+#undef Q21_COP
+    return 1;
+}
+
+/* Run the parallel control chain before the base blocks:
+ *   control_joint = zeros; control_joint[target rows] = control_img_in(ctx)
+ *   c = before_proj(control_joint) + x_joint          (block 0)
+ *   for k in 0..15: c = control_block_k(c); hints[k] = after_proj_k(c)
+ * x_joint is the base joint stream (ctx->carrier) as assembled by the scatter
+ * before any base block runs. Hints are left in ctx->control_hints. */
+static int q21_gpu_control_chain(q21_gpu *ctx, int tokens, int target_tokens,
+                                 int prefix_rows, const float *control_context,
+                                 char *error, size_t error_size) {
+    const size_t dim = (size_t)tokens * Q21_HIDDEN;
+    const q21_gpu_control *control = ctx->control;
+    const uint32_t dim_u32 = (uint32_t)dim;
+#define Q21_COP(call, label)                                                   \
+    do {                                                                       \
+        if (!(call)) {                                                          \
+            snprintf(error, error_size, "%s failed: %s", label,                \
+                     qzen_gpu_error(ctx->gpu));                                   \
+            return 0;                                                           \
+        }                                                                       \
+    } while (0)
+    Q21_COP(qzen_gpu_tensor_write_f32(
+                ctx->control_ctx_f32, control_context,
+                (size_t)target_tokens * Q21_CONTROL_IN_DIM),
+            "qwen control context upload");
+    Q21_COP(qzen_gpu_cast_f32_to_bf16(
+                ctx->gpu, ctx->image_bf16, ctx->control_ctx_f32,
+                (uint32_t)((size_t)target_tokens * Q21_CONTROL_IN_DIM)),
+            "qwen control context cast");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->normed, ctx->image_bf16,
+                                 control->img_w, control->img_b,
+                                 (uint32_t)target_tokens, Q21_CONTROL_IN_DIM,
+                                 Q21_HIDDEN),
+            "qwen control img_in");
+    Q21_COP(qzen_gpu_cast_bf16_to_f32(
+                ctx->gpu, ctx->image_f32, ctx->normed,
+                (uint32_t)((size_t)target_tokens * Q21_HIDDEN)),
+            "qwen control img_in cast");
+    /* control_joint: text rows stay zero, the target rows carry the projected
+     * 129-channel conditioning (control_joint[:, image_pad_mask] = features). */
+    Q21_COP(qzen_gpu_clear_f32(ctx->gpu, ctx->control_carrier, 0,
+                               (size_t)prefix_rows * Q21_HIDDEN),
+            "qwen control joint clear");
+    Q21_COP(qzen_gpu_copy_d2d_f32(
+                ctx->gpu, ctx->control_carrier, (size_t)prefix_rows * Q21_HIDDEN,
+                ctx->image_f32, 0, (size_t)target_tokens * Q21_HIDDEN),
+            "qwen control joint scatter");
+    /* x_joint = the base joint stream before any base block. */
+    Q21_COP(qzen_gpu_copy_d2d_f32(ctx->gpu, ctx->control_x, 0, ctx->carrier, 0,
+                                  dim),
+            "qwen control x_joint copy");
+    /* Block 0 merges the base stream: c = before_proj(c) + x_joint. */
+    Q21_COP(qzen_gpu_cast_f32_to_bf16(ctx->gpu, ctx->normed,
+                                      ctx->control_carrier, dim_u32),
+            "qwen control before_proj cast");
+    Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->q, ctx->normed,
+                                 control->blocks[0].before_w,
+                                 control->blocks[0].before_b,
+                                 (uint32_t)tokens, Q21_HIDDEN, Q21_HIDDEN),
+            "qwen control before_proj");
+    Q21_COP(qzen_gpu_cast_bf16_to_f32(ctx->gpu, ctx->image_f32, ctx->q,
+                                      dim_u32),
+            "qwen control before_proj cast back");
+    Q21_COP(qzen_gpu_add_scaled_f32(ctx->gpu, ctx->control_carrier,
+                                    ctx->image_f32, ctx->control_x, 1.0f, 1.0f,
+                                    dim_u32),
+            "qwen control merge x_joint");
+    for (int k = 0; k < Q21_CONTROL_BLOCKS; k++) {
+        if (!q21_gpu_control_block_run(ctx, &control->blocks[k], tokens,
+                                       prefix_rows, error, error_size))
+            return 0;
+        /* Skip hint k = after_proj(c), kept BF16 for the base-block injection. */
+        Q21_COP(qzen_gpu_cast_f32_to_bf16(ctx->gpu, ctx->normed,
+                                          ctx->control_carrier, dim_u32),
+                "qwen control after_proj cast");
+        Q21_COP(qzen_gpu_linear_bf16(ctx->gpu, ctx->control_hints[k],
+                                     ctx->normed, control->blocks[k].after_w,
+                                     control->blocks[k].after_b,
+                                     (uint32_t)tokens, Q21_HIDDEN, Q21_HIDDEN),
+                "qwen control after_proj");
+    }
+#undef Q21_COP
     return 1;
 }
 
@@ -1950,19 +2339,21 @@ int qzen_qwen21_apply_lora(qzen_qwen21_model *model, const char *path, float sca
     if (!qzen_st_read_header(path, &header, error, error_size)) return 0;
     struct {
         const char *subpath;
+        const char *alias;
         uint32_t out_dim;
         uint32_t in_dim;
     } specs[7] = {
-        {"attn.to_q", Q21_HIDDEN, Q21_HIDDEN},
-        {"attn.to_k", Q21_HIDDEN, Q21_HIDDEN},
-        {"attn.to_v", Q21_HIDDEN, Q21_HIDDEN},
-        {"attn.to_out.0", Q21_HIDDEN, Q21_HIDDEN},
-        {"img_mlp.net.0.proj", Q21_FFN, Q21_HIDDEN},
-        {"img_mlp.net.0.gate", Q21_FFN, Q21_HIDDEN},
-        {"img_mlp.net.2", Q21_HIDDEN, Q21_FFN},
+        {"attn.to_q", NULL, Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_k", NULL, Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_v", NULL, Q21_HIDDEN, Q21_HIDDEN},
+        {"attn.to_out.0", NULL, Q21_HIDDEN, Q21_HIDDEN},
+        {"img_mlp.proj", "img_mlp.net.0.proj", Q21_FFN, Q21_HIDDEN},
+        {"img_mlp.gate_layer", "img_mlp.net.0.gate", Q21_FFN, Q21_HIDDEN},
+        {"img_mlp.out", "img_mlp.net.2", Q21_HIDDEN, Q21_FFN},
     };
-    static const char *const prefixes[2] = {
+    static const char *const prefixes[3] = {
         "transformer.transformer_blocks",
+        "diffusion_model.transformer_blocks",
         "transformer_blocks"
     };
     static const char *const down_suffixes[3] = {
@@ -1989,19 +2380,23 @@ int qzen_qwen21_apply_lora(qzen_qwen21_model *model, const char *path, float sca
         for (int module = 0; module < 7 && ok; module++) {
             char down_name[256], up_name[256], alpha_name[256];
             int found = 0;
-            for (int p = 0; p < 2 && !found; p++) {
-                for (int s = 0; s < 3 && !found; s++) {
-                    snprintf(down_name, sizeof(down_name), "%s.%d.%s.%s",
-                             prefixes[p], layer, specs[module].subpath,
-                             down_suffixes[s]);
-                    snprintf(up_name, sizeof(up_name), "%s.%d.%s.%s",
-                             prefixes[p], layer, specs[module].subpath,
-                             up_suffixes[s]);
-                    if (qzen_st_find(&header, down_name) ||
-                        qzen_st_find(&header, up_name)) {
-                        snprintf(alpha_name, sizeof(alpha_name), "%s.%d.%s.alpha",
-                                 prefixes[p], layer, specs[module].subpath);
-                        found = 1;
+            const char *names[2] = {specs[module].subpath, specs[module].alias};
+            for (int n = 0; n < 2 && !found; n++) {
+                if (!names[n]) continue;
+                for (int p = 0; p < 3 && !found; p++) {
+                    for (int s = 0; s < 3 && !found; s++) {
+                        snprintf(down_name, sizeof(down_name), "%s.%d.%s.%s",
+                                 prefixes[p], layer, names[n],
+                                 down_suffixes[s]);
+                        snprintf(up_name, sizeof(up_name), "%s.%d.%s.%s",
+                                 prefixes[p], layer, names[n],
+                                 up_suffixes[s]);
+                        if (qzen_st_find(&header, down_name) ||
+                            qzen_st_find(&header, up_name)) {
+                            snprintf(alpha_name, sizeof(alpha_name), "%s.%d.%s.alpha",
+                                     prefixes[p], layer, names[n]);
+                            found = 1;
+                        }
                     }
                 }
             }
@@ -2084,6 +2479,31 @@ static int q21_forward_device(qzen_qwen21_model *model,
     const int tokens = layout.tokens;
     const int prefix_rows = layout.prefix_rows;
     const size_t dim = (size_t)tokens * Q21_HIDDEN;
+    /* Qwen-Image 2.1 Fun ControlNet-Union: fail before any weight upload when
+     * the requested conditioning cannot be served by this model. */
+    const int control_active =
+        request->control_context != NULL && request->control_scale > 0.0f;
+    if (control_active) {
+        if (!ctx->control) {
+            snprintf(error, error_size,
+                     "qwen21 ControlNet weights are not loaded");
+            q21_layout_free(&layout);
+            return 0;
+        }
+        if (ctx->stream_blocks) {
+            snprintf(error, error_size,
+                     "qwen21 ControlNet requires resident DiT blocks");
+            q21_layout_free(&layout);
+            return 0;
+        }
+        if (layout.ref_count > 0 || layout.image_pad_count > 0) {
+            snprintf(error, error_size,
+                     "qwen21 ControlNet cannot be combined with identity "
+                     "references");
+            q21_layout_free(&layout);
+            return 0;
+        }
+    }
     if (!q21_gpu_scratch_prepare(ctx, request, &layout, error, error_size)) {
         q21_layout_free(&layout);
         return 0;
@@ -2200,6 +2620,17 @@ static int q21_forward_device(qzen_qwen21_model *model,
         }
         qzen_gpu_tensor_free(prefix_f32);
         if (!scatter_ok) break;
+        if (control_active) {
+            /* Parallel control chain runs before the base blocks and leaves
+             * one skip hint per control block in ctx->control_hints. */
+            if (!q21_gpu_control_scratch_prepare(ctx, tokens, image_tokens,
+                                                 error, error_size))
+                break;
+            if (!q21_gpu_control_chain(ctx, tokens, image_tokens, prefix_rows,
+                                       request->control_context, error,
+                                       error_size))
+                break;
+        }
         int layer_failed = 0;
         for (int layer = 0; layer < Q21_LAYERS; layer++) {
             if (ctx->stream_blocks) {
@@ -2221,6 +2652,22 @@ static int q21_forward_device(qzen_qwen21_model *model,
                                    layout.ref_count, error, error_size)) {
                 layer_failed = 1;
                 break;
+            }
+            /* ControlNet skip injection: hidden = hidden + hints[k] * scale on
+             * the base layers listed in control_layers (0,2,...,30). */
+            if (control_active &&
+                (layer % Q21_CONTROL_LAYER_STEP) == 0 &&
+                layer / Q21_CONTROL_LAYER_STEP < Q21_CONTROL_BLOCKS) {
+                const int hint = layer / Q21_CONTROL_LAYER_STEP;
+                if (!qzen_gpu_add_bf16_scaled_f32(
+                        ctx->gpu, ctx->carrier, ctx->control_hints[hint],
+                        request->control_scale, (uint32_t)dim)) {
+                    snprintf(error, error_size,
+                             "qwen control hint %d failed: %s", hint,
+                             qzen_gpu_error(ctx->gpu));
+                    layer_failed = 1;
+                    break;
+                }
             }
             if (getenv("Q21_DUMP_DIR")) {
                 char stage[32];

@@ -105,6 +105,15 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
     public bool SupportsZImageInpaintLora => AbiGuard.ZImageInpaintLoraSupported;
 
     /// <summary>
+    /// Whether the loaded native library implements the ninth additive ABI v1
+    /// increment: Qwen-Image 2.1 Fun ControlNet-Union. The control request
+    /// embeds the ordinary qwen21 request, so LoRA composes with ControlNet
+    /// through <see cref="QwenImageOptions.Lora"/> and there is no separate
+    /// control-LoRA capability.
+    /// </summary>
+    public bool SupportsQwen21Control => AbiGuard.Qwen21ControlSupported;
+
+    /// <summary>
     /// Creates a native engine instance. With no options,
     /// <c>QwenZImage.config.json</c> is loaded automatically and its model
     /// directories are passed straight into the native backend; an explicit
@@ -353,6 +362,37 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
         }
     }
 
+    /// <summary>
+    /// Generates a Qwen-Image 2.1 image conditioned by Fun ControlNet-Union
+    /// (VACE-style control latent + keep mask + inpaint latent; synchronous,
+    /// may take minutes). <see cref="Qwen21ControlOptions.ControlImage"/>
+    /// carries the structure guide and the optional
+    /// <see cref="Qwen21ControlOptions.InpaintImage"/> +
+    /// <see cref="Qwen21ControlOptions.Mask"/> pair carries the inpaint
+    /// source. Requires a native library implementing the ninth additive ABI
+    /// v1 increment; see <see cref="SupportsQwen21Control"/>.
+    /// </summary>
+    public GenerationResult GenerateQwen21Control(Qwen21ControlOptions options,
+                                           IProgress<GenerationProgress>? progress = null,
+                                           CancellationToken cancellationToken = default)
+    {
+        QziImage image = CallQwen21Control(options, progress, cancellationToken,
+                                           out TimeSpan elapsed);
+        try
+        {
+            int length = checked((int)image.Size);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(length);
+            new ReadOnlySpan<byte>(image.Data, length).CopyTo(buffer);
+            return new GenerationResult(buffer, length, (int)image.Width,
+                                        (int)image.Height, options.Seed,
+                                        GenerationModel.Qwen21, elapsed);
+        }
+        finally
+        {
+            ReleaseImage(ref image);
+        }
+    }
+
     /// <summary>Generates a Z-Image PNG (synchronous, may take minutes).</summary>
     public GenerationResult GenerateZImage(ZImageOptions options,
                                            IProgress<GenerationProgress>? progress = null,
@@ -439,6 +479,9 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             Qwen21EditExOptions advanced => GenerateQwen21EditEx(advanced, progress, cancellationToken),
             Qwen21EditOptions edit => GenerateQwen21Edit(edit, progress, cancellationToken),
             Qwen21IdentityRefOptions identity => GenerateQwen21IdentityRef(identity, progress, cancellationToken),
+            // Qwen21 ControlNet derives from QwenImageOptions, so it must be
+            // matched before the base record.
+            Qwen21ControlOptions qwenControl => GenerateQwen21Control(qwenControl, progress, cancellationToken),
             QwenImageOptions qwen => GenerateQwen21(qwen, progress, cancellationToken),
             // Inpaint derives from the ControlNet options, so it must come first.
             ZImageInpaintOptions inpaint => GenerateZImageInpaint(inpaint, progress, cancellationToken),
@@ -469,6 +512,9 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                 break;
             case Qwen21IdentityRefOptions identity:
                 image = CallQwen21IdentityRef(identity, progress, cancellationToken, out _);
+                break;
+            case Qwen21ControlOptions qwenControl:
+                image = CallQwen21Control(qwenControl, progress, cancellationToken, out _);
                 break;
             case QwenImageOptions qwen:
                 image = CallQwen21(qwen, progress, cancellationToken, out _);
@@ -537,6 +583,14 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
         => Task.Run(() => GenerateQwen21IdentityRef(options, progress, cancellationToken),
                     cancellationToken);
 
+    /// <summary>Async wrapper over the synchronous Qwen-Image 2.1 ControlNet call.</summary>
+    public Task<GenerationResult> GenerateQwen21ControlAsync(
+        Qwen21ControlOptions options,
+        IProgress<GenerationProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+        => Task.Run(() => GenerateQwen21Control(options, progress, cancellationToken),
+                    cancellationToken);
+
     /// <summary>Async wrapper over the synchronous native call.</summary>
     public Task<GenerationResult> GenerateZImageAsync(
         ZImageOptions options,
@@ -598,7 +652,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                                                        tier, lora);
 
         return Invoke(&request, null, null, null, null, null, null, null, null, null,
-                      callbacks, cancellationToken, out elapsed);
+                      null, callbacks, cancellationToken, out elapsed);
     }
 
     private QziImage CallQwen21Edit(Qwen21EditOptions options,
@@ -647,7 +701,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             // The native call is synchronous, so both pins stay alive until
             // Invoke returns and the caller owns the resulting PNG buffer.
             return Invoke(null, null, &request, null, null, null, null, null, null, null,
-                          callbacks, cancellationToken, out elapsed);
+                          null, callbacks, cancellationToken, out elapsed);
         }
     }
 
@@ -713,7 +767,7 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
             // The native call is synchronous, so both pins stay alive until
             // Invoke returns and the caller owns the resulting PNG buffer.
             return Invoke(null, null, null, null, &request, null, null, null, null, null,
-                          callbacks, cancellationToken, out elapsed);
+                          null, callbacks, cancellationToken, out elapsed);
         }
     }
 
@@ -783,13 +837,77 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                 // The native call is synchronous, so every GCHandle and all
                 // three fixed pins stay alive until Invoke returns.
                 return Invoke(null, null, null, null, null, null, &request, null, null, null,
-                              callbacks, cancellationToken, out elapsed);
+                              null, callbacks, cancellationToken, out elapsed);
             }
         }
         finally
         {
             foreach (GCHandle pin in pins)
                 if (pin.IsAllocated) pin.Free();
+        }
+    }
+
+    private QziImage CallQwen21Control(Qwen21ControlOptions options,
+                                       IProgress<GenerationProgress>? progress,
+                                       CancellationToken cancellationToken,
+                                       out TimeSpan elapsed)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        RequestValidator.Validate(options);
+        ThrowIfDisposed();
+        if (!AbiGuard.Qwen21ControlSupported)
+            throw new QziException(QziStatus.Unsupported,
+                "The loaded native library does not implement Qwen-Image 2.1 Fun " +
+                "ControlNet-Union (qzi_generate_qwen21_control is not exported). Rebuild " +
+                "QwenZImageNative from the matching source tree; text-to-image, " +
+                "editing and identity-reference generation are unaffected.");
+        cancellationToken.ThrowIfCancellationRequested();
+
+        using var prompt = new Utf8PinnedString(options.Prompt);
+        using var negative = new Utf8PinnedString(options.NegativePrompt);
+        using var tier = new Utf8PinnedString(options.TierName);
+        using var lora = new Utf8PinnedString(options.Lora);
+        // null ControlType becomes a NULL pointer; a non-null one is already
+        // the lowercase canonical value produced by EffectiveControlType.
+        using var controlType = new Utf8PinnedString(options.EffectiveControlType);
+        using var callbacks = new CallbackScope(progress, cancellationToken);
+
+        QziQwen21Request baseRequest = BuildQwen21Request(options, prompt, negative,
+                                                           tier, lora);
+        QziRasterImage? control = options.ControlImage;
+        QziRasterImage? inpaint = options.InpaintImage;
+        QziRasterImage? mask = options.Mask;
+        // Non-empty stand-ins keep `fixed` well defined when an input is
+        // absent; the pointer is only passed when the image is present.
+        byte[] controlBytes = control?.Bytes ?? [0];
+        byte[] inpaintBytes = inpaint?.Bytes ?? [0];
+        byte[] maskBytes = mask?.Bytes ?? [0];
+        fixed (byte* controlPtr = controlBytes)
+        fixed (byte* inpaintPtr = inpaintBytes)
+        fixed (byte* maskPtr = maskBytes)
+        {
+            QziQwen21ControlRequest request = new()
+            {
+                Base = baseRequest,
+                ControlRgb = control is null ? null : controlPtr,
+                ControlWidth = control is null ? 0u : (uint)control.Width,
+                ControlHeight = control is null ? 0u : (uint)control.Height,
+                ControlType = controlType.Pointer,
+                // 0.0f is the ABI sentinel for the engine default (1.0), the
+                // same value qzi.c normalises the raw sentinel into.
+                ControlScale = options.ControlScale,
+                InpaintRgb = inpaint is null ? null : inpaintPtr,
+                InpaintWidth = inpaint is null ? 0u : (uint)inpaint.Width,
+                InpaintHeight = inpaint is null ? 0u : (uint)inpaint.Height,
+                Mask = mask is null ? null : maskPtr,
+                MaskWidth = mask is null ? 0u : (uint)mask.Width,
+                MaskHeight = mask is null ? 0u : (uint)mask.Height,
+                Flags = options.Flags
+            };
+            // The native call is synchronous, so all three pins stay alive
+            // until Invoke returns and the caller owns the resulting PNG buffer.
+            return Invoke(null, null, null, null, null, null, null, null, null, null,
+                          &request, callbacks, cancellationToken, out elapsed);
         }
     }
 
@@ -860,11 +978,11 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                 Flags = 0
             };
             return Invoke(null, null, null, null, null, null, null, &loraRequest, null, null,
-                          callbacks, cancellationToken, out elapsed);
+                          null, callbacks, cancellationToken, out elapsed);
         }
 
         return Invoke(null, &baseRequest, null, null, null, null, null, null, null, null,
-                      callbacks, cancellationToken, out elapsed);
+                      null, callbacks, cancellationToken, out elapsed);
     }
 
     private QziImage CallZImageControl(ZImageControlOptions options,
@@ -935,11 +1053,11 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                     Flags = 0
                 };
                 return Invoke(null, null, null, null, null, null, null, null,
-                              &loraRequest, null, callbacks, cancellationToken,
+                              &loraRequest, null, null, callbacks, cancellationToken,
                               out elapsed);
             }
             return Invoke(null, null, null, &request, null, null, null, null, null,
-                          null, callbacks, cancellationToken, out elapsed);
+                          null, null, callbacks, cancellationToken, out elapsed);
         }
     }
 
@@ -1023,10 +1141,10 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                     Flags = 0
                 };
                 return Invoke(null, null, null, null, null, null, null, null, null,
-                              &loraRequest, callbacks, cancellationToken, out elapsed);
+                              &loraRequest, null, callbacks, cancellationToken, out elapsed);
             }
             return Invoke(null, null, null, null, null, &request, null, null, null,
-                          null, callbacks, cancellationToken, out elapsed);
+                          null, null, callbacks, cancellationToken, out elapsed);
         }
     }
 
@@ -1037,10 +1155,11 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
                             QziZImageLoraRequest* zimageLora,
                             QziZImageControlLoraRequest* zimageControlLora,
                             QziZImageInpaintLoraRequest* zimageInpaintLora,
+                            QziQwen21ControlRequest* qwen21Control,
                             CallbackScope scope,
                             CancellationToken cancellationToken, out TimeSpan elapsed)
     {
-        // Exactly one of the ten request pointers is non-null. The callbacks
+        // Exactly one of the eleven request pointers is non-null. The callbacks
         // struct is a local copy whose address stays valid for the whole
         // synchronous call; the owning scope keeps the live-token entry alive.
         QziCallbacks callbacks = scope.Callbacks;
@@ -1055,7 +1174,11 @@ public sealed unsafe class QziClient : IDisposable, IQziExecutor
         try
         {
             int status;
-            if (editEx is not null)
+            if (qwen21Control is not null)
+                status = NativeMethods.GenerateQwen21Control(engine, qwen21Control, &callbacks,
+                                                             &image, error,
+                                                             NativeMethods.ErrorCapacity);
+            else if (editEx is not null)
                 status = NativeMethods.GenerateQwen21EditEx(engine, editEx, &callbacks, &image,
                                                             error, NativeMethods.ErrorCapacity);
             else if (edit is not null)

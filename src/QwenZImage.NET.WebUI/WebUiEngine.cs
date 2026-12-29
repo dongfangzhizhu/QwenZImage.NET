@@ -82,6 +82,14 @@ public sealed record WebUiEngineHealth
     [JsonPropertyName("supports_zimage_lora_control")]
     public bool SupportsZImageLoraControl { get; init; }
 
+    /// <summary>
+    /// Whether the loaded native library exports the ninth additive ABI v1
+    /// increment (Qwen-Image 2.1 Fun ControlNet-Union). Mirrors the top-level
+    /// <c>supports_qwen21_control</c> flag in <c>/api/health</c>.
+    /// </summary>
+    [JsonPropertyName("supports_qwen21_control")]
+    public bool SupportsQwen21Control { get; init; }
+
     /// <summary>Active memory profile (auto/high/balanced/low/lowest) or null.</summary>
     public string? MemoryProfile { get; init; }
 
@@ -150,6 +158,16 @@ public static class WebUiCapabilities
         "and plain Z-Image LoRA generation are unaffected.";
 
     /// <summary>
+    /// 400 message for a Qwen-Image 2.1 ControlNet job on a library without
+    /// the ninth additive ABI v1 increment.
+    /// </summary>
+    public const string Qwen21ControlUnavailable =
+        "The loaded native library does not implement Qwen-Image 2.1 Fun " +
+        "ControlNet-Union (qzi_generate_qwen21_control is not exported). Rebuild " +
+        "QwenZImageNative from the matching source tree; Qwen-Image 2.1 " +
+        "text-to-image, editing and identity-reference generation are unaffected.";
+
+    /// <summary>
     /// Two-argument overload kept for callers that predate the third additive
     /// increment; it assumes the advanced capability follows the basic one.
     /// </summary>
@@ -215,15 +233,9 @@ public static class WebUiCapabilities
                     supportsZImageLoraControl: supportsZImageLora);
 
     /// <summary>
-    /// Returns a 400-style error when <paramref name="options"/> needs a
-    /// feature the loaded library does not provide, otherwise <c>null</c>.
-    /// Editing, ControlNet, advanced editing, inpaint, identity references,
-    /// Z-Image LoRA and ControlNet / inpaint + LoRA are additive in ABI v1: an
-    /// older library still serves plain text-to-image but lacks the matching
-    /// export. Rejecting here means the operator sees a 400 instead of a
-    /// queued job failing minutes later (or silently degrading to text-to-image
-    /// / the noise backend). The HTTP endpoint always supplies the real
-    /// capability probe results.
+    /// Eight-argument overload kept for callers that predate the ninth additive
+    /// increment (Qwen-Image 2.1 ControlNet); it assumes the capability exists,
+    /// leaving the managed client's capability check to reject it when not.
     /// </summary>
     public static string? ErrorFor(GenerationOptions options,
                                    bool supportsImageEditing,
@@ -233,12 +245,41 @@ public static class WebUiCapabilities
                                    bool supportsIdentityReference,
                                    bool supportsZImageLora,
                                    bool supportsZImageLoraControl)
+        => ErrorFor(options, supportsImageEditing, supportsControlNet,
+                    supportsAdvancedEditing, supportsInpaint,
+                    supportsIdentityReference, supportsZImageLora,
+                    supportsZImageLoraControl, supportsQwen21Control: true);
+
+    /// <summary>
+    /// Returns a 400-style error when <paramref name="options"/> needs a
+    /// feature the loaded library does not provide, otherwise <c>null</c>.
+    /// Editing, ControlNet, advanced editing, inpaint, identity references,
+    /// Z-Image LoRA, ControlNet / inpaint + LoRA and Qwen-Image 2.1 ControlNet
+    /// are additive in ABI v1: an older library still serves plain
+    /// text-to-image but lacks the matching export. Rejecting here means the
+    /// operator sees a 400 instead of a queued job failing minutes later (or
+    /// silently degrading to text-to-image / the noise backend). The HTTP
+    /// endpoint always supplies the real capability probe results.
+    /// </summary>
+    public static string? ErrorFor(GenerationOptions options,
+                                   bool supportsImageEditing,
+                                   bool supportsControlNet,
+                                   bool supportsAdvancedEditing,
+                                   bool supportsInpaint,
+                                   bool supportsIdentityReference,
+                                   bool supportsZImageLora,
+                                   bool supportsZImageLoraControl,
+                                   bool supportsQwen21Control)
         => options switch
         {
             // Inpaint derives from ControlNet, so it must be matched first.
             ZImageInpaintOptions when !supportsInpaint => InpaintUnavailable,
             Qwen21IdentityRefOptions when !supportsIdentityReference =>
                 IdentityReferenceUnavailable,
+            // Qwen21 ControlNet derives from QwenImageOptions, so it must be
+            // matched before the plain qwen21 rule (there is none, but keep the
+            // derived-first ordering explicit for future additions).
+            Qwen21ControlOptions when !supportsQwen21Control => Qwen21ControlUnavailable,
             Qwen21EditExOptions when !supportsAdvancedEditing => AdvancedEditingUnavailable,
             Qwen21EditOptions when !supportsImageEditing => EditingUnavailable,
             ZImageControlOptions when !supportsControlNet => ControlNetUnavailable,
@@ -325,6 +366,12 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
     /// </summary>
     public bool SupportsZImageLoraControl => _client.SupportsZImageControlLora;
 
+    /// <summary>
+    /// Whether the loaded native library exports the ninth additive ABI v1
+    /// increment (Qwen-Image 2.1 Fun ControlNet-Union).
+    /// </summary>
+    public bool SupportsQwen21Control => _client.SupportsQwen21Control;
+
     /// <summary>Reads the resolved low-VRAM budget and live device VRAM.</summary>
     public QziMemoryPlan GetMemoryPlan() => _client.GetMemoryPlan();
 
@@ -346,6 +393,8 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
                 _client.GenerateZImageControl(control, progress, cancellationToken),
             Qwen21IdentityRefOptions identity =>
                 _client.GenerateQwen21IdentityRef(identity, progress, cancellationToken),
+            Qwen21ControlOptions qwenControl =>
+                _client.GenerateQwen21Control(qwenControl, progress, cancellationToken),
             _ => _client.Generate(options, progress, cancellationToken)
         };
 
@@ -389,6 +438,7 @@ public sealed class WebUiEngine : IQziExecutor, IDisposable
             SupportsLowVram = SupportsLowVram,
             SupportsZImageLora = SupportsZImageLora,
             SupportsZImageLoraControl = SupportsZImageLoraControl,
+            SupportsQwen21Control = SupportsQwen21Control,
             MemoryProfile = memoryProfile,
             PoolReleaseMib = poolReleaseMib,
             ReferenceEncodeCap = referenceEncodeCap

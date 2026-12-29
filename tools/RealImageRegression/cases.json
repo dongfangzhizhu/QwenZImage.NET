@@ -62,6 +62,54 @@
     "negative_prompt": "blurry, low quality, distorted"
   },
   {
+    "id": "qwen21-control-turbo-512",
+    "model": "qwen21-control",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "tier": "turbo",
+    "control_type": "pose",
+    "control_scale": 1.0
+  },
+  {
+    "id": "qwen21-control-lora-512",
+    "model": "qwen21-control",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "tier": "turbo",
+    "control_type": "pose",
+    "control_scale": 1.0,
+    "lora": "qwen_image_2.1_DMD2-2steps.safetensors",
+    "lora_scale": 1.0
+  },
+  {
+    "id": "qwen21-control-scale-512",
+    "model": "qwen21-control",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "tier": "turbo",
+    "control_type": "pose",
+    "control_scale": 0.5
+  },
+  {
+    "id": "qwen21-control-inpaint-512",
+    "model": "qwen21-control",
+    "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",
+    "width": 512,
+    "height": 512,
+    "seed": 42,
+    "tier": "turbo",
+    "control_type": "pose",
+    "control_scale": 1.0,
+    "inpaint_image": "builtin",
+    "mask_image": "builtin"
+  },
+  {
     "id": "zimage-bf16-512",
     "model": "zimage",
     "prompt": "A red fox walks through fresh snow at dawn, cinematic light, sharp detail",

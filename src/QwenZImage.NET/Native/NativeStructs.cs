@@ -200,6 +200,34 @@ internal unsafe struct QziQwen21IdentityRefRequest
     public uint Flags;
 }
 
+/// <summary>
+/// Ninth additive ABI v1 request: Qwen-Image 2.1 Fun ControlNet-Union. The
+/// ordinary qwen21 request (including lora / lora_scale) is embedded first,
+/// followed by the optional control image, control type / scale, optional
+/// inpaint source and optional mask. All image inputs are planar RGB8 (the
+/// mask is single-channel, white = repaint). Field order and packing must
+/// match <c>qzi_qwen21_control_request</c> in native/include/qzi.h;
+/// <see cref="AbiGuard"/> verifies sizeof() against
+/// qzi_qwen21_control_layout().
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct QziQwen21ControlRequest
+{
+    public QziQwen21Request Base;
+    public byte* ControlRgb;
+    public uint ControlWidth;
+    public uint ControlHeight;
+    public byte* ControlType;
+    public float ControlScale;
+    public byte* InpaintRgb;
+    public uint InpaintWidth;
+    public uint InpaintHeight;
+    public byte* Mask;
+    public uint MaskWidth;
+    public uint MaskHeight;
+    public uint Flags;
+}
+
 /// <summary>Function pointers are passed as IntPtr so the source-generated
 /// marshaller treats the whole struct as blittable (no marshalling stubs).</summary>
 [StructLayout(LayoutKind.Sequential)]

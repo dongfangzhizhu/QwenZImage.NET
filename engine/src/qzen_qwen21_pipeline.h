@@ -99,6 +99,20 @@ typedef struct {
      * and before VAE decode. Returning non-zero aborts immediately. */
     int (*should_cancel)(void *opaque);
     void *cancel_opaque;
+    /* Qwen-Image 2.1 Fun ControlNet-Union conditioning, appended so existing
+     * positional initialisers keep their meaning (zero/NULL = plain base
+     * forward). control_context is F32 [height*width][129] row-major: 64
+     * control latent channels | 1 keep mask (1 = keep, 0 = regenerate) | 64
+     * inpaint latent channels, one row per target token. It is fed to BOTH the
+     * positive and the negative CFG pass, like the upstream control pipeline.
+     * control_scale is the hint weight (1.0 = as published, 0 = off). */
+    const float *control_context;
+    float control_scale;
+    /* Optional image_pad_mask for the negative CFG prompt when conditioning on
+     * multimodal reference images (Wan2GP encodes both positive and negative
+     * prompts with the same reference images so CFG guides text without
+     * amplifying image conditioning). NULL keeps the plain negative pass. */
+    const uint8_t *neg_image_pad_mask;
 } qzen_qwen21_sample;
 
 /* Phase progress for the resident service: "dit" with (step, steps) before each

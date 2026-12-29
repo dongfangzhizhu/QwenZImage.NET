@@ -28,6 +28,8 @@ internal static unsafe class AbiGuard
     private static int _zImageLoraControlState;
     // 0 = not probed, 1 = no inpaint + LoRA, 2 = inpaint + LoRA verified.
     private static int _zImageInpaintLoraState;
+    // 0 = not probed, 1 = no Qwen-Image 2.1 ControlNet, 2 = verified.
+    private static int _qwen21ControlState;
 
     internal static void Verify()
     {
@@ -397,6 +399,46 @@ internal static unsafe class AbiGuard
             Volatile.Write(ref _zImageInpaintLoraState, supported ? 2 : 1);
             return supported;
         }
+    }
+
+    /// <summary>
+    /// True when the loaded library implements the ninth additive ABI v1
+    /// increment: Qwen-Image 2.1 Fun ControlNet-Union. The control request
+    /// embeds only the ordinary qwen21 request (which already carries the
+    /// LoRA fields), so no other optional feature is a prerequisite. Export
+    /// discovery of the feature query, the layout export and the generate
+    /// symbol plus a sizeof check is the only safe probe; a v1 library
+    /// predating this increment has none of them.
+    /// </summary>
+    internal static bool Qwen21ControlSupported
+    {
+        get
+        {
+            int state = Volatile.Read(ref _qwen21ControlState);
+            if (state != 0) return state == 2;
+            Verify();
+            bool supported = ProbeQwen21ControlFeatures();
+            Volatile.Write(ref _qwen21ControlState, supported ? 2 : 1);
+            return supported;
+        }
+    }
+
+    private static bool ProbeQwen21ControlFeatures()
+    {
+        IntPtr handle = NativeLibraryLoader.Handle;
+        if (handle == IntPtr.Zero) return false;
+        if (!NativeLibrary.TryGetExport(handle, "qzi_abi_features", out IntPtr features) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_qwen21_control_layout", out IntPtr layout) ||
+            !NativeLibrary.TryGetExport(handle, "qzi_generate_qwen21_control", out _))
+            return false;
+
+        uint bits = ((delegate* unmanaged<uint>)features)();
+        if ((bits & NativeMethods.FeatureQwen21Control) == 0) return false;
+
+        nuint nativeSize = ((delegate* unmanaged<nuint>)layout)();
+        Check("qzi_qwen21_control_request", nativeSize,
+              sizeof(QziQwen21ControlRequest));
+        return true;
     }
 
     private static void Check(string name, nuint native, int managed)

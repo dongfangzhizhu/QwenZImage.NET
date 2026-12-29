@@ -285,6 +285,7 @@ internal sealed class RegressionCase
     [JsonPropertyName("control_image")] public string? ControlImage { get; set; }
     [JsonPropertyName("control_type")] public string? ControlType { get; set; }
     [JsonPropertyName("control_scale")] public float? ControlScale { get; set; }
+    [JsonPropertyName("inpaint_image")] public string? InpaintImage { get; set; }
     [JsonPropertyName("mask_image")] public string? MaskImage { get; set; }
 
     public GenerationOptions ToOptions() => Model switch
@@ -324,6 +325,28 @@ internal sealed class RegressionCase
             ControlType = ControlType,
             ControlScale = ControlScale ?? 0.0f
         },
+        // Ninth additive ABI v1 increment: Qwen-Image 2.1 Fun ControlNet-Union
+        // (VACE-style 129-channel conditioning). control_image / inpaint_image /
+        // mask_image paths may be supplied; otherwise deterministic built-in
+        // patterns keep the case self-contained. An inpaint source is only
+        // added when inpaint_image or mask_image is present, so a control-only
+        // case matches the plain ControlNet path.
+        "qwen21-control" => new Qwen21ControlOptions
+        {
+            Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
+            Tier = string.Equals(Tier, "base", StringComparison.OrdinalIgnoreCase)
+                ? QwenImageTier.Base : QwenImageTier.Turbo,
+            Steps = Steps, Guidance = Guidance, NegativePrompt = NegativePrompt,
+            Lora = Lora, LoraScale = LoraScale,
+            ControlImage = LoadControlImage(),
+            ControlType = ControlType,
+            ControlScale = ControlScale ?? 0.0f,
+            InpaintImage = string.IsNullOrWhiteSpace(InpaintImage) &&
+                           string.IsNullOrWhiteSpace(MaskImage)
+                ? null
+                : LoadInpaintImage(),
+            Mask = string.IsNullOrWhiteSpace(MaskImage) ? null : LoadMaskImage()
+        },
         "zimage-inpaint" => new ZImageInpaintOptions
         {
             Prompt = Prompt, Width = Width, Height = Height, Seed = Seed,
@@ -336,10 +359,14 @@ internal sealed class RegressionCase
         _ => throw new InvalidDataException($"unknown model \"{Model}\" in case {Id}")
     };
 
+    private static bool IsExplicitPath(string? value)
+        => !string.IsNullOrWhiteSpace(value) &&
+           !string.Equals(value, "builtin", StringComparison.OrdinalIgnoreCase);
+
     private QziRasterImage LoadControlImage()
     {
-        if (!string.IsNullOrWhiteSpace(ControlImage))
-            return QziRasterImage.FromPngFile(ControlImage);
+        if (IsExplicitPath(ControlImage))
+            return QziRasterImage.FromPngFile(ControlImage!);
         // Deterministic 256x256 RGB gradient (no committed binary asset needed).
         const int size = 256;
         byte[] rgb = new byte[size * size * 3];
@@ -356,10 +383,34 @@ internal sealed class RegressionCase
         return QziRasterImage.FromInterleavedRgb(rgb, size, size);
     }
 
+    private QziRasterImage LoadInpaintImage()
+    {
+        if (IsExplicitPath(InpaintImage))
+            return QziRasterImage.FromPngFile(InpaintImage!);
+        // Deterministic 256x256 RGB pattern distinct from the control guide
+        // (vertical stripes + a bright disc), so control and inpaint latents
+        // are not accidentally identical.
+        const int size = 256;
+        byte[] rgb = new byte[size * size * 3];
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                int i = (y * size + x) * 3;
+                bool disc = (x - 128) * (x - 128) + (y - 128) * (y - 128) <= 80 * 80;
+                byte baseValue = (byte)(((x / 16) + (y / 16)) % 2 == 0 ? 0x30 : 0xC0);
+                rgb[i] = disc ? (byte)0xFF : baseValue;
+                rgb[i + 1] = disc ? (byte)0xE0 : baseValue;
+                rgb[i + 2] = disc ? (byte)0x40 : baseValue;
+            }
+        }
+        return QziRasterImage.FromInterleavedRgb(rgb, size, size);
+    }
+
     private QziRasterImage LoadMaskImage()
     {
-        if (!string.IsNullOrWhiteSpace(MaskImage))
-            return QziRasterImage.FromPngMask(File.ReadAllBytes(MaskImage));
+        if (IsExplicitPath(MaskImage))
+            return QziRasterImage.FromPngMask(File.ReadAllBytes(MaskImage!));
         // Left half white (repaint), right half black (keep the control image).
         const int size = 256;
         byte[] mask = new byte[size * size];
@@ -372,12 +423,20 @@ internal sealed class RegressionCase
     public string Describe()
     {
         StringBuilder s = new($"{Model} {Width}x{Height} seed={Seed}");
-        if (Model == "qwen21")
+        if (Model is "qwen21" or "qwen21-control")
         {
             s.Append($" tier={Tier ?? "turbo"}");
             if (Steps is not null) s.Append($" steps={Steps}");
             if (Guidance is not null) s.Append($" guidance={Guidance}");
             if (Lora is not null) s.Append($" lora={Lora} scale={LoraScale ?? 1.0f}");
+            if (Model == "qwen21-control")
+            {
+                s.Append($" control={ControlType ?? "auto"}");
+                if (ControlScale is not null) s.Append($" scale={ControlScale}");
+                if (!string.IsNullOrWhiteSpace(InpaintImage) ||
+                    !string.IsNullOrWhiteSpace(MaskImage))
+                    s.Append(" inpaint");
+            }
         }
         else
         {

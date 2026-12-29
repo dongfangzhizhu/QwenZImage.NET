@@ -59,6 +59,14 @@ internal static unsafe partial class NativeMethods
     /// </summary>
     internal const uint FeatureZImageLoraControl = 0x80u;
 
+    /// <summary>
+    /// Capability bit for Qwen-Image 2.1 Fun ControlNet-Union (ninth additive
+    /// ABI v1 increment). ControlNet + LoRA composes through the embedded
+    /// base request's lora / lora_scale fields, so there is no separate
+    /// control-LoRA bit. Added without bumping the ABI.
+    /// </summary>
+    internal const uint FeatureQwen21Control = 0x100u;
+
     [LibraryImport(LibraryName, EntryPoint = "qzi_abi_version")]
     internal static partial uint AbiVersion();
 
@@ -255,6 +263,28 @@ internal static unsafe partial class NativeMethods
     internal static partial int GenerateZImageInpaintLora(
                                                    IntPtr engine,
                                                    QziZImageInpaintLoraRequest* request,
+                                                   QziCallbacks* callbacks,
+                                                   QziImage* image,
+                                                   byte* error, nuint errorCap);
+
+    /// <summary>
+    /// Additive in ABI v1, ninth increment (Qwen-Image 2.1 Fun ControlNet-
+    /// Union). Never call until <see cref="AbiGuard.Qwen21ControlSupported"/>
+    /// has confirmed the exports exist.
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_qwen21_control_layout")]
+    internal static partial nuint Qwen21ControlLayout();
+
+    /// <summary>
+    /// Additive in ABI v1, ninth increment: Qwen-Image 2.1 ControlNet. Older
+    /// libraries do not export this symbol, so never call it until
+    /// <see cref="AbiGuard.Qwen21ControlSupported"/> has confirmed the export
+    /// exists (otherwise an EntryPointNotFoundException escapes).
+    /// </summary>
+    [LibraryImport(LibraryName, EntryPoint = "qzi_generate_qwen21_control")]
+    internal static partial int GenerateQwen21Control(
+                                                   IntPtr engine,
+                                                   QziQwen21ControlRequest* request,
                                                    QziCallbacks* callbacks,
                                                    QziImage* image,
                                                    byte* error, nuint errorCap);

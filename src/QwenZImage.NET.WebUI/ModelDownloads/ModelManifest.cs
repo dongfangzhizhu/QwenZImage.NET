@@ -99,7 +99,9 @@ public static class ModelManifest
 
     /// <summary>
     /// Rewrites the fixed Hugging Face prefix when <c>QZI_HF_MIRROR</c> is set.
-    /// The rest of the URL always comes from the static catalogue.
+    /// The rest of the URL always comes from the static catalogue. Catalogue
+    /// entries hosted outside Hugging Face (the ModelScope ControlNet
+    /// checkpoint) are returned verbatim: the mirror only applies to HF.
     /// </summary>
     public static string ResolveUrl(string url, string? mirror)
     {
@@ -110,7 +112,7 @@ public static class ModelManifest
             throw new ArgumentException(
                 $"{MirrorEnvironmentVariable} must be an absolute http(s) URL.", nameof(mirror));
         if (!url.StartsWith(HuggingFacePrefix, StringComparison.Ordinal))
-            throw new ArgumentException("Only WanGP Hugging Face URLs can be mirrored.", nameof(url));
+            return url;
         return trimmed + "/" + url[HuggingFacePrefix.Length..];
     }
 
@@ -229,6 +231,30 @@ public static class ModelManifest
                         Variants: [V("default", "BF16 · 1.36 GB", Hf(Qwen21Repo, "loras/Qwen-Image-2.1-viggle-image-swap-v0.1-lora-r256.safetensors"), 1359157592)]),
                 ],
                 Note: "Licence: the Viggle adapters carry the Qwen Research License on the HF repo. Do not redistribute them."),
+
+            // ---------------------------------------- Qwen21 ControlNet Union
+            new ModelGroup(
+                "qwen21-control", "Qwen-Image 2.1 Fun ControlNet-Union", "qwen21_control_dir",
+                QziConfig.Qwen21ControlDirectoryVariable, "models/qwen21_control",
+                ModelPathKind.FileOrDirectory,
+                "Weights for qwen21-control (VACE-style 129-channel conditioning). The config key may point at one .safetensors file or at a directory.",
+                Optional: true,
+                Files:
+                [
+                    new ModelFile(
+                        "qwen21.control.union", "Fun ControlNet-Union",
+                        "Qwen-Image-2.1-Fun-Controlnet-Union.safetensors",
+                        "7.03 GiB BF16 checkpoint: 16 control blocks injected into base layers 0,2,...,30; control_in_dim 129 (64 control latent + 1 keep mask + 64 inpaint latent).",
+                        Required: false,
+                        Variants:
+                        [
+                            V("default", "BF16 · 7.03 GB",
+                              "https://modelscope.cn/models/PAI/Qwen-Image-2.1-Fun-Controlnet-Union/resolve/master/Qwen-Image-2.1-Fun-Controlnet-Union.safetensors",
+                              7550979904)
+                        ],
+                        Note: "The engine matches Qwen-Image-2.1-Fun-Controlnet-Union*.safetensors when the config key is a directory."),
+                ],
+                Note: "Hosted on ModelScope (not Hugging Face): https://modelscope.cn/models/PAI/Qwen-Image-2.1-Fun-Controlnet-Union — SHA256 65d6b66d734da9e7ff5ef04e7db3a133553a52a3f29a7fcb3e9cce8fa21dcfcd. QZI_HF_MIRROR does not rewrite ModelScope URLs. ControlNet has no separate inpaint checkpoint: inpaint conditioning reuses these weights."),
 
             // -------------------------------------------------------- Z-Image
             new ModelGroup(

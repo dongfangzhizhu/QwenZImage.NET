@@ -55,6 +55,7 @@ typedef struct qzen_state {
     /* Paths resolved from QwenZImage.config.json / the qzi_engine_config. */
     char qwen21_dir[QZEN_PATH_CAP];
     char qwen21_lora_dir[QZEN_PATH_CAP];
+    char qwen21_control_dir[QZEN_PATH_CAP]; /* Fun ControlNet-Union weights */
     char zimage_dir[QZEN_PATH_CAP];
     char zimage_nunchaku_dir[QZEN_PATH_CAP];
     char zimage_control_dir[QZEN_PATH_CAP];  /* ControlNet Union 2.1 weights */
@@ -452,17 +453,25 @@ done:
 
 /* Wan2GP's 4-slot DiT expansion requires one VAE latent cell for every four
  * Qwen3-VL merged image pads. Both towers therefore have to consume the SAME
- * reference canvas. The latent grid is rounded to even cells so the visual
- * patch grid can be split into 2x2 merge blocks. */
-static void identity_reference_grid(const qzi_qwen21_identity_ref_request *identity,
-                                    int latent_w, int latent_h, uint32_t cap,
-                                    int *out_w, int *out_h)
+ * reference canvas. Preserve each reference image's own aspect ratio (rather
+ * than center-cropping a portrait face into a landscape box), scale its area
+ * by (weight / 100)^2 relative to the target canvas, clamp to `cap`, and round
+ * to even latent cells (>= 2) so 32-pixel alignment and 2x2 visual merge are
+ * exact. */
+static void identity_reference_grid_for(const qzi_qwen21_identity_ref_request *identity,
+                                        uint32_t src_w, uint32_t src_h,
+                                        int latent_w, int latent_h, uint32_t cap,
+                                        int *out_w, int *out_h)
 {
     const float weight = identity && identity->identity_ref_weight > 0.0f
                        ? identity->identity_ref_weight : QZI_IDENTITY_REF_DEFAULT_WEIGHT;
     const double ratio = (double)weight / 100.0;
-    int lw = (int)((double)latent_w * ratio + 0.5);
-    int lh = (int)((double)latent_h * ratio + 0.5);
+    const double target_area = (double)latent_w * (double)latent_h * ratio * ratio;
+    const double aspect = (src_w > 0 && src_h > 0)
+                        ? (double)src_w / (double)src_h
+                        : (double)latent_w / (double)latent_h;
+    int lw = (int)(sqrt(target_area * aspect) + 0.5);
+    int lh = (int)(sqrt(target_area / aspect) + 0.5);
     if (lw < 2) lw = 2;
     if (lh < 2) lh = 2;
     if (lw & 1) lw++;
@@ -470,11 +479,139 @@ static void identity_reference_grid(const qzi_qwen21_identity_ref_request *ident
     int cap_latent = (int)(cap / 16u);
     if (cap_latent > 0 && (cap_latent & 1)) cap_latent--;
     if (cap_latent >= 2) {
-        if (lw > cap_latent) lw = cap_latent;
-        if (lh > cap_latent) lh = cap_latent;
+        int max_side = lw > lh ? lw : lh;
+        if (max_side > cap_latent) {
+            double down = (double)cap_latent / (double)max_side;
+            lw = (int)((double)lw * down);
+            lh = (int)((double)lh * down);
+            lw &= ~1;
+            lh &= ~1;
+            if (lw < 2) lw = 2;
+            if (lh < 2) lh = 2;
+        }
     }
     *out_w = lw;
     *out_h = lh;
+}
+
+/* Even latent grid <= cap for a single canvas (edit / outpaint vision + VAE ref). */
+static void edit_reference_grid(int latent_w, int latent_h, uint32_t cap,
+                                int *out_w, int *out_h)
+{
+    int lw = latent_w, lh = latent_h;
+    int cap_latent = (int)(cap / 16u);
+    if (cap_latent > 0 && (cap_latent & 1)) cap_latent--;
+    if (cap_latent >= 2) {
+        int max_side = lw > lh ? lw : lh;
+        if (max_side > cap_latent) {
+            double down = (double)cap_latent / (double)max_side;
+            lw = (int)((double)lw * down);
+            lh = (int)((double)lh * down);
+        }
+    }
+    lw &= ~1;
+    lh &= ~1;
+    if (lw < 2) lw = 2;
+    if (lh < 2) lh = 2;
+    *out_w = lw;
+    *out_h = lh;
+}
+
+/* WanGP restore_outpainting_source(): smoothstep-blend the original unmasked
+ * interior pixels back into the outpainted canvas so the source stays crisp
+ * while edges transition seamlessly. */
+static void restore_outpainting_source(uint8_t *rgb_planar, uint8_t *alpha,
+                                       const uint8_t *source_planar,
+                                       const uint8_t *edit_mask,
+                                       uint32_t canvas_w, uint32_t canvas_h,
+                                       uint32_t margin_left, uint32_t margin_top,
+                                       uint32_t inner_w, uint32_t inner_h)
+{
+    const int has_top = margin_top > 0u;
+    const int has_bottom = margin_top + inner_h < canvas_h;
+    const int has_left = margin_left > 0u;
+    const int has_right = margin_left + inner_w < canvas_w;
+    uint32_t upper = 0u, lower = 0u, leading = 0u, trailing = 0u;
+    {
+        uint32_t count = (uint32_t)(has_top + has_bottom);
+        if (count > 0u && inner_h > 32u) {
+            uint32_t desired = (inner_h / 4u / 32u) * 32u;
+            if (desired < 128u) desired = 128u;
+            if (desired > 256u) desired = 256u;
+            uint32_t avail = ((inner_h - 32u) / count / 32u) * 32u;
+            uint32_t band = desired < avail ? desired : avail;
+            if (has_top) upper = band;
+            if (has_bottom) lower = band;
+        }
+    }
+    {
+        uint32_t count = (uint32_t)(has_left + has_right);
+        if (count > 0u && inner_w > 32u) {
+            uint32_t desired = (inner_w / 4u / 32u) * 32u;
+            if (desired < 128u) desired = 128u;
+            if (desired > 256u) desired = 256u;
+            uint32_t avail = ((inner_w - 32u) / count / 32u) * 32u;
+            uint32_t band = desired < avail ? desired : avail;
+            if (has_left) leading = band;
+            if (has_right) trailing = band;
+        }
+    }
+    float *vert = (float *)malloc(inner_h * sizeof(float));
+    float *horiz = (float *)malloc(inner_w * sizeof(float));
+    if (!vert || !horiz) { free(vert); free(horiz); return; }
+    for (uint32_t y = 0; y < inner_h; y++) {
+        float w = 1.0f;
+        if (upper > 1u && y < upper) {
+            float t = (float)y / (float)(upper - 1u);
+            w *= t * t * (3.0f - 2.0f * t);
+        }
+        if (lower > 1u && y >= inner_h - lower) {
+            float t = (float)(inner_h - 1u - y) / (float)(lower - 1u);
+            w *= t * t * (3.0f - 2.0f * t);
+        }
+        vert[y] = w;
+    }
+    for (uint32_t x = 0; x < inner_w; x++) {
+        float w = 1.0f;
+        if (leading > 1u && x < leading) {
+            float t = (float)x / (float)(leading - 1u);
+            w *= t * t * (3.0f - 2.0f * t);
+        }
+        if (trailing > 1u && x >= inner_w - trailing) {
+            float t = (float)(inner_w - 1u - x) / (float)(trailing - 1u);
+            w *= t * t * (3.0f - 2.0f * t);
+        }
+        horiz[x] = w;
+    }
+    const size_t plane = (size_t)canvas_w * canvas_h;
+    for (uint32_t y = 0; y < inner_h; y++) {
+        const size_t row = (size_t)(margin_top + y) * canvas_w + margin_left;
+        for (uint32_t x = 0; x < inner_w; x++) {
+            float w = vert[y] * horiz[x];
+            if (edit_mask) w *= 1.0f - (float)edit_mask[row + x] / 255.0f;
+            if (w <= 0.0f) continue;
+            const size_t p = row + x;
+            if (w >= 1.0f) {
+                for (uint32_t c = 0; c < 3u; c++)
+                    rgb_planar[c * plane + p] = source_planar[c * plane + p];
+                if (alpha) alpha[p] = 255u;
+            } else {
+                for (uint32_t c = 0; c < 3u; c++) {
+                    float orig = (float)source_planar[c * plane + p];
+                    float gen = (float)rgb_planar[c * plane + p];
+                    float mix = orig * w + gen * (1.0f - w);
+                    rgb_planar[c * plane + p] =
+                        (uint8_t)(mix < 0.0f ? 0.0f : mix > 255.0f ? 255.0f : mix + 0.5f);
+                }
+                if (alpha) {
+                    float mix_a = 255.0f * w + (float)alpha[p] * (1.0f - w);
+                    alpha[p] = (uint8_t)(mix_a < 0.0f ? 0.0f : mix_a > 255.0f ? 255.0f : mix_a + 0.5f);
+                }
+            }
+        }
+    }
+    free(vert);
+    free(horiz);
 }
 
 /* Planar RGB8 [3][H][W] + alpha plane [H][W] -> interleaved RGBA8. */
@@ -815,6 +952,78 @@ static qzi_status ensure_qwen21_dit(qzen_state *s, int turbo,
     return QZI_OK;
 }
 
+/* Resolve qwen21_control_dir: either the safetensors file itself or a
+ * directory holding it (prefer the published file name, else the
+ * lexicographically first *.safetensors). */
+static int resolve_qwen21_control_path(const char *configured, char *out,
+                                       size_t cap)
+{
+    if (!configured || !*configured) return 0;
+    if (is_regular(configured)) {
+        copy_path(out, cap, configured);
+        return 1;
+    }
+    if (!is_directory(configured)) return 0;
+    char candidate[QZEN_PATH_CAP];
+    if (join_path(candidate, sizeof(candidate), configured,
+                  "Qwen-Image-2.1-Fun-Controlnet-Union.safetensors") &&
+        is_regular(candidate)) {
+        copy_path(out, cap, candidate);
+        return 1;
+    }
+    DIR *stream = opendir(configured);
+    if (!stream) return 0;
+    char best[256] = "";
+    struct dirent *entry;
+    while ((entry = readdir(stream)) != NULL) {
+        const char *name = entry->d_name;
+        size_t length = strlen(name);
+        if (length <= 12 || strcmp(name + length - 12, ".safetensors") != 0)
+            continue;
+        if (!*best || strcmp(name, best) < 0)
+            snprintf(best, sizeof(best), "%s", name);
+    }
+    closedir(stream);
+    if (!*best) return 0;
+    return join_path(out, cap, configured, best);
+}
+
+/* The Qwen-Image 2.1 Fun ControlNet-Union checkpoint is a separate ~7.0 GiB
+ * BF16 safetensors file, uploaded lazily into the resident DiT's GPU context
+ * on the first ControlNet request. A missing path is a configuration error
+ * (not an engine failure) so callers get an actionable message. The control
+ * tensors live and die with the DiT: forgetting the DiT drops them too. */
+static qzi_status ensure_qwen21_control(qzen_state *s,
+                                        progress_bridge *bridge,
+                                        char *error, size_t error_cap)
+{
+    if (s->dit && qzen_qwen21_control_ready(s->dit)) return QZI_OK;
+    if (!*s->qwen21_control_dir) {
+        qzi_set_error(error, error_cap,
+            "qwen21_control_dir is not configured: set it in "
+            "QwenZImage.config.json (or QZI_QWEN21_CONTROL_DIR) to the "
+            "Qwen-Image-2.1-Fun-Controlnet-Union.safetensors file");
+        return QZI_ERR_NOT_CONFIGURED;
+    }
+    char path[QZEN_PATH_CAP] = "";
+    if (!resolve_qwen21_control_path(s->qwen21_control_dir, path,
+                                     sizeof(path)) ||
+        !is_regular(path)) {
+        qzi_set_error_fmt(error, error_cap,
+            "qwen21 ControlNet weights not found under %s",
+            s->qwen21_control_dir);
+        return QZI_ERR_NOT_CONFIGURED;
+    }
+    bridge_emit(bridge, "model load", 0, 1);
+    char local[QZEN_ERR_CAP] = "";
+    if (!qzen_qwen21_control_attach(s->dit, path, local, sizeof(local))) {
+        qzi_set_error_fmt(error, error_cap, "qwen21 ControlNet weights: %s",
+                          local);
+        return QZI_ERR_ENGINE;
+    }
+    return QZI_OK;
+}
+
 static int q21_post_drop_enabled(void)
 {
     char v[16];
@@ -1118,6 +1327,10 @@ static qzi_status qzen_init(void **out_context,
     copy_path(s->text_cache_dir, sizeof(s->text_cache_dir), cache);
     copy_path(s->qwen21_lora_dir, sizeof(s->qwen21_lora_dir),
               qzen_config_field(&file, "qwen21_lora_dir"));
+    /* The C ABI v1 has no Qwen21 ControlNet path field either: it arrives
+     * through the config file or QZI_QWEN21_CONTROL_DIR. */
+    copy_path(s->qwen21_control_dir, sizeof(s->qwen21_control_dir),
+              qzen_config_field(&file, "qwen21_control_dir"));
     copy_path(s->zimage_nunchaku_dir, sizeof(s->zimage_nunchaku_dir),
               qzen_config_field(&file, "zimage_nunchaku_dir"));
     copy_path(s->zimage_dit_dir, sizeof(s->zimage_dit_dir),
@@ -1182,6 +1395,11 @@ static void qzen_shutdown(void *context)
 #define QZEN_RED_OUTPAINTING_PROMPT \
     "Remove the red paddings on the sides and show what's behind them."
 
+/* Qwen-Image 2.1 Fun ControlNet-Union context width: 64 control latent
+ * channels | 1 keep mask (1 = keep, 0 = regenerate) | 64 inpaint latent
+ * channels, matching qwenimage21_control.yaml's control_in_dim. */
+#define QZEN_QWEN21_CONTROL_DIM 129
+
 /* WanGP model_modes -> LanPaint NSteps ({2:2, 3:5, 4:10, 5:15}). */
 static int qzen_lanpaint_iterations(uint32_t model_mode)
 {
@@ -1199,6 +1417,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                                             const qzi_qwen21_edit_request *edit,
                                             const qzi_qwen21_edit_ex_request *adv,
                                             const qzi_qwen21_identity_ref_request *identity,
+                                            const qzi_qwen21_control_request *control,
                                             const qzi_callbacks *callbacks,
                                             qzi_image *out_image,
                                             char *error, size_t error_cap)
@@ -1208,6 +1427,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
     char local[QZEN_ERR_CAP] = "";
     const qzi_qwen21_edit_request *edit_ref = adv ? &adv->base : edit;
     const qzi_qwen21_request *request = identity ? &identity->base
+                                        : control ? &control->base
                                         : (edit_ref ? &edit_ref->base : base);
     const int turbo = !(request->tier && *request->tier &&
                         strcmp(request->tier, "base") == 0);
@@ -1230,27 +1450,37 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
     float *text = NULL, *negative = NULL;
     int text_tokens = 0, negative_tokens = 0, negative_owned = 0;
     float *latent = NULL, *init_latent = NULL;
+    float *control_context = NULL, *control_latent = NULL, *inpaint_latent = NULL;
+    float *mask_keep = NULL;
     uint8_t *rgb = NULL, *packed = NULL, *alpha = NULL;
     uint8_t *reference = NULL, *canvas_mask = NULL, *latent_mask = NULL;
     uint8_t *red_canvas = NULL;
+    uint8_t *control_canvas = NULL, *inpaint_canvas = NULL, *control_mask_canvas = NULL;
     uint8_t *image_pad_mask = NULL;
+    uint8_t *neg_image_pad_mask = NULL;
+    int32_t *neg_visual_pad_pos = NULL;
+    int neg_visual_pad_count = 0;
     float *identity_latents[QZI_MAX_IDENTITY_REFS] = {NULL};
     const float *identity_ptrs[QZI_MAX_IDENTITY_REFS] = {NULL};
     int identity_heights[QZI_MAX_IDENTITY_REFS] = {0};
     int identity_widths[QZI_MAX_IDENTITY_REFS] = {0};
+    int visual_ref_count = 0;
     uint8_t *identity_canvas = NULL;
     uint8_t *visual_canvas = NULL;
+    uint8_t *visual_slots[QZI_MAX_IDENTITY_REFS] = {NULL};
     const uint8_t *visual_rgb[QZI_MAX_IDENTITY_REFS] = {NULL};
     uint32_t visual_w[QZI_MAX_IDENTITY_REFS] = {0};
     uint32_t visual_h[QZI_MAX_IDENTITY_REFS] = {0};
-        int visual_pad_counts[QZI_MAX_IDENTITY_REFS] = {0};
-        int visual_grid_h[QZI_MAX_IDENTITY_REFS] = {0};
-        int visual_grid_w[QZI_MAX_IDENTITY_REFS] = {0};
-        float *visual_merged = NULL;
-        float *visual_deep[3] = {NULL, NULL, NULL};
-        int32_t *visual_pad_pos = NULL;
-        int visual_pad_count = 0;
-        int visual_pad_n = 0;
+    int visual_pad_counts[QZI_MAX_IDENTITY_REFS] = {0};
+    int visual_grid_h[QZI_MAX_IDENTITY_REFS] = {0};
+    int visual_grid_w[QZI_MAX_IDENTITY_REFS] = {0};
+    float *visual_merged = NULL;
+    float *visual_deep[3] = {NULL, NULL, NULL};
+    int32_t *visual_pad_pos = NULL;
+    int visual_pad_count = 0;
+    int visual_pad_n = 0;
+    const uint8_t *edit_ref_planar = NULL;
+    const uint8_t *edit_mask_canvas = NULL;
     char *prompt_owned = NULL;
     qzi_status status = QZI_ERR_ENGINE;
 
@@ -1258,6 +1488,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
      * native/native contract: never read caller-owned pixels before checking
      * the dimensions that describe them. */
     status = identity ? qzi_validate_qwen21_identity_ref(identity, error, error_cap)
+            : control ? qzi_validate_qwen21_control(control, error, error_cap)
             : adv ? qzi_validate_qwen21_edit_ex(adv, error, error_cap)
             : edit_ref ? qzi_validate_qwen21_edit(edit_ref, error, error_cap)
                        : qzi_validate_qwen21(request, error, error_cap);
@@ -1270,6 +1501,13 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                                request->lora_scale, &bridge,
                                error, error_cap);
     if (status != QZI_OK) return status;
+    /* The control blocks live in the DiT's device context, so the 7 GiB pack
+     * is uploaded lazily right after the DiT is resident and before the text
+     * tower starts. */
+    if (control) {
+        status = ensure_qwen21_control(s, &bridge, error, error_cap);
+        if (status != QZI_OK) return status;
+    }
 
     bridge_emit(&bridge, "text", 0, 1);
     /* WanGP: input_prompt.rstrip().rstrip(".") + ". " +
@@ -1292,46 +1530,192 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         memcpy(prompt_owned + length, suffix, suffix_len + 1u);
         prompt = prompt_owned;
     }
-    if (identity) {
-        /* The visual tower and the VAE reference MUST see the same canvas:
-         * four merged Qwen3-VL image pads carry exactly one VAE latent cell
-         * in Wan2GP's 4-slot joint DiT. */
-        const uint32_t cap = identity->reference_encode_max_side
-                           ? identity->reference_encode_max_side
-                           : s->reference_encode_cap;
-        int ref_lw = 0, ref_lh = 0;
-        identity_reference_grid(identity, (int)request->width / 16,
-                                (int)request->height / 16, cap, &ref_lw, &ref_lh);
-        const uint32_t visual_w_px = (uint32_t)ref_lw * 16u;
-        const uint32_t visual_h_px = (uint32_t)ref_lh * 16u;
-        const size_t visual_img_bytes = (size_t)visual_w_px * visual_h_px * 3u;
-        /* Allocate one contiguous slab with a distinct slice per reference so
-         * multi-reference requests never overwrite earlier references. */
-        visual_canvas = (uint8_t *)malloc(visual_img_bytes * identity->reference_count);
-        if (!visual_canvas) {
-            qzi_set_error(error, error_cap, "out of memory for the visual canvas");
-            status = QZI_ERR_OUT_OF_MEMORY;
-            goto done;
-        }
-        for (uint32_t index = 0; index < identity->reference_count; index++) {
-            uint8_t *slot_buf = visual_canvas + (size_t)index * visual_img_bytes;
-            if (!resample_planar_cover(identity->reference_rgb[index],
-                                       identity->reference_widths[index],
-                                       identity->reference_heights[index],
-                                       visual_w_px, visual_h_px, 3u,
-                                       slot_buf)) {
-                qzi_set_error_fmt(error, error_cap,
-                                  "cannot fit visual reference %u",
-                                  (unsigned)index);
+    const uint32_t canvas_w = (uint32_t)request->width;
+    const uint32_t canvas_h = (uint32_t)request->height;
+    const int latent_w = request->width / 16;
+    const int latent_h = request->height / 16;
+    const size_t plane = (size_t)latent_h * latent_w;
+    const size_t canvas_pixels = (size_t)canvas_w * canvas_h;
+
+    /* Prepare edit / outpainting canvas BEFORE vision & text encoding so
+     * Qwen-Image 2.1 sees <image1> through both the Qwen3-VL vision tower and
+     * the DiT condition-latent stream (matching Wan2GP models/qwen21/pipeline.py). */
+    if (edit_ref) {
+        const uint32_t margin_left = outpainting ? adv->margin_left : 0u;
+        const uint32_t margin_top = outpainting ? adv->margin_top : 0u;
+        const uint32_t inner_w = outpainting
+            ? canvas_w - adv->margin_left - adv->margin_right : canvas_w;
+        const uint32_t inner_h = outpainting
+            ? canvas_h - adv->margin_top - adv->margin_bottom : canvas_h;
+        edit_ref_planar = edit_ref->reference_rgb;
+        edit_mask_canvas = edit_ref->mask;
+        const int needs_fit = outpainting ||
+                              edit_ref->reference_width != canvas_w ||
+                              edit_ref->reference_height != canvas_h;
+        if (outpainting) {
+            /* Red Canvas outpainting (Wan2GP): paste the source into the inner
+             * rectangle surrounded by opaque red (FF0000). Interior edit mask
+             * keeps only painted interior strokes (margins are 0, not 255). */
+            red_canvas = (uint8_t *)malloc(canvas_pixels * 3u);
+            if (!red_canvas) {
+                qzi_set_error(error, error_cap,
+                              "out of memory for the red outpainting canvas");
+                status = QZI_ERR_OUT_OF_MEMORY;
+                goto done;
+            }
+            memset(red_canvas, 0, canvas_pixels * 3u);
+            memset(red_canvas, 255, canvas_pixels); /* planar R channel */
+            if (!resample_planar_into(edit_ref->reference_rgb,
+                                      edit_ref->reference_width,
+                                      edit_ref->reference_height,
+                                      red_canvas, canvas_w, canvas_h,
+                                      margin_left, margin_top,
+                                      inner_w, inner_h, 3u)) {
+                qzi_set_error(error, error_cap,
+                    "cannot cover-fit the reference into the outpainting source rectangle");
                 status = QZI_ERR_ENGINE;
                 goto done;
             }
-            visual_rgb[index] = slot_buf;
-            visual_w[index] = visual_w_px;
-            visual_h[index] = visual_h_px;
-            visual_pad_counts[index] = (ref_lw / 2) * (ref_lh / 2);
-            visual_grid_w[index] = ref_lw / 2;
-            visual_grid_h[index] = ref_lh / 2;
+            edit_ref_planar = red_canvas;
+            if (edit_ref->mask) {
+                canvas_mask = (uint8_t *)calloc(canvas_pixels, 1u);
+                if (!canvas_mask) {
+                    qzi_set_error(error, error_cap,
+                                  "out of memory for the interior outpainting mask");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_into(edit_ref->mask,
+                                          edit_ref->reference_width,
+                                          edit_ref->reference_height,
+                                          canvas_mask, canvas_w, canvas_h,
+                                          margin_left, margin_top,
+                                          inner_w, inner_h, 1u)) {
+                    qzi_set_error(error, error_cap,
+                        "cannot cover-fit the edit mask into the outpainting source rectangle");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                edit_mask_canvas = canvas_mask;
+            } else {
+                edit_mask_canvas = NULL;
+            }
+        } else if (needs_fit) {
+            reference = (uint8_t *)malloc(canvas_pixels * 3u);
+            if (!reference) {
+                qzi_set_error(error, error_cap,
+                              "out of memory for the resampled reference");
+                status = QZI_ERR_OUT_OF_MEMORY;
+                goto done;
+            }
+            if (!resample_planar_cover(edit_ref->reference_rgb,
+                                       edit_ref->reference_width,
+                                       edit_ref->reference_height,
+                                       canvas_w, canvas_h, 3u, reference)) {
+                qzi_set_error(error, error_cap,
+                              "cannot cover-fit the reference image");
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            edit_ref_planar = reference;
+            if (edit_ref->mask) {
+                canvas_mask = (uint8_t *)malloc(canvas_pixels);
+                if (!canvas_mask) {
+                    qzi_set_error(error, error_cap,
+                                  "out of memory for the resampled mask");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_cover(edit_ref->mask,
+                                           edit_ref->reference_width,
+                                           edit_ref->reference_height,
+                                           canvas_w, canvas_h, 1u,
+                                           canvas_mask)) {
+                    qzi_set_error(error, error_cap,
+                                  "cannot cover-fit the edit mask");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                edit_mask_canvas = canvas_mask;
+            }
+        }
+    }
+
+    if (identity || edit_ref) {
+        /* The visual tower and the VAE reference MUST see the same canvas:
+         * four merged Qwen3-VL image pads carry exactly one VAE latent cell
+         * in Wan2GP's 4-slot joint DiT. */
+        if (identity) {
+            const uint32_t cap = identity->reference_encode_max_side
+                               ? identity->reference_encode_max_side
+                               : s->reference_encode_cap;
+            visual_ref_count = (int)identity->reference_count;
+            for (uint32_t index = 0; index < identity->reference_count; index++) {
+                int ref_lw = 0, ref_lh = 0;
+                identity_reference_grid_for(identity,
+                                            identity->reference_widths[index],
+                                            identity->reference_heights[index],
+                                            latent_w, latent_h, cap,
+                                            &ref_lw, &ref_lh);
+                const uint32_t vw = (uint32_t)ref_lw * 16u;
+                const uint32_t vh = (uint32_t)ref_lh * 16u;
+                visual_slots[index] = (uint8_t *)malloc((size_t)vw * vh * 3u);
+                if (!visual_slots[index]) {
+                    qzi_set_error(error, error_cap, "out of memory for the visual canvas");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_cover(identity->reference_rgb[index],
+                                           identity->reference_widths[index],
+                                           identity->reference_heights[index],
+                                           vw, vh, 3u,
+                                           visual_slots[index])) {
+                    qzi_set_error_fmt(error, error_cap,
+                                      "cannot fit visual reference %u",
+                                      (unsigned)index);
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                visual_rgb[index] = visual_slots[index];
+                visual_w[index] = vw;
+                visual_h[index] = vh;
+                identity_widths[index] = ref_lw;
+                identity_heights[index] = ref_lh;
+                visual_pad_counts[index] = (ref_lw / 2) * (ref_lh / 2);
+                visual_grid_w[index] = ref_lw / 2;
+                visual_grid_h[index] = ref_lh / 2;
+            }
+        } else {
+            int edit_lw = 0, edit_lh = 0;
+            edit_reference_grid(latent_w, latent_h, s->reference_encode_cap,
+                                &edit_lw, &edit_lh);
+            const uint32_t vw = (uint32_t)edit_lw * 16u;
+            const uint32_t vh = (uint32_t)edit_lh * 16u;
+            visual_ref_count = 1;
+            if (vw == canvas_w && vh == canvas_h) {
+                visual_rgb[0] = edit_ref_planar;
+            } else {
+                visual_slots[0] = (uint8_t *)malloc((size_t)vw * vh * 3u);
+                if (!visual_slots[0]) {
+                    qzi_set_error(error, error_cap, "out of memory for the visual edit canvas");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_cover(edit_ref_planar, canvas_w, canvas_h,
+                                           vw, vh, 3u, visual_slots[0])) {
+                    qzi_set_error(error, error_cap, "cannot fit visual edit reference");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                visual_rgb[0] = visual_slots[0];
+            }
+            visual_w[0] = vw;
+            visual_h[0] = vh;
+            identity_widths[0] = edit_lw;
+            identity_heights[0] = edit_lh;
+            visual_pad_counts[0] = (edit_lw / 2) * (edit_lh / 2);
+            visual_grid_w[0] = edit_lw / 2;
+            visual_grid_h[0] = edit_lh / 2;
         }
         if (!s->text) {
             s->text = qzen_qwen21_text_open(s->q_text, 0, error, error_cap);
@@ -1344,7 +1728,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         }
         local[0] = '\0';
         if (!qzen_qwen21_vision_forward(s->vision, visual_rgb, visual_w, visual_h,
-                                        (int)identity->reference_count,
+                                        visual_ref_count,
                                         &visual_merged, visual_deep,
                                         &visual_pad_n, local, sizeof(local))) {
             qzi_set_error_fmt(error, error_cap, "visual tower: %s", local);
@@ -1357,10 +1741,10 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         s->vision = NULL;
     }
 
-    int text_ok = identity
+    int text_ok = (visual_ref_count > 0)
         ? encode_text_vision(s, prompt, visual_pad_counts,
                              visual_grid_h, visual_grid_w,
-                             (int)identity->reference_count, visual_merged,
+                             visual_ref_count, visual_merged,
                              &visual_pad_pos, &visual_pad_count,
                              (const float *const *)visual_deep,
                              &text, &text_tokens, local, sizeof(local))
@@ -1370,7 +1754,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         status = QZI_ERR_ENGINE;
         goto done;
     }
-    if (identity && visual_pad_count > 0) {
+    if (visual_ref_count > 0 && visual_pad_count > 0) {
         image_pad_mask = (uint8_t *)calloc((size_t)text_tokens, 1u);
         if (!image_pad_mask) {
             qzi_set_error(error, error_cap,
@@ -1384,7 +1768,40 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         }
     }
     if (!turbo) {
-        if (request->negative_prompt && *request->negative_prompt) {
+        const char *neg_text = (request->negative_prompt && *request->negative_prompt)
+                             ? request->negative_prompt : " ";
+        if (visual_ref_count > 0) {
+            /* Wan2GP encodes both positive and negative branches with the same
+             * reference images so CFG guides the prompt without amplifying
+             * reference conditioning. Reuses visual_merged/visual_deep. */
+            if (!encode_text_vision(s, neg_text, visual_pad_counts,
+                                    visual_grid_h, visual_grid_w,
+                                    visual_ref_count, visual_merged,
+                                    &neg_visual_pad_pos, &neg_visual_pad_count,
+                                    (const float *const *)visual_deep,
+                                    &negative, &negative_tokens,
+                                    local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap,
+                                  "negative prompt: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            negative_owned = 1;
+            if (neg_visual_pad_count > 0) {
+                neg_image_pad_mask = (uint8_t *)calloc((size_t)negative_tokens, 1u);
+                if (!neg_image_pad_mask) {
+                    qzi_set_error(error, error_cap,
+                                  "out of memory for the negative DiT image pad mask");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                for (int i = 0; i < neg_visual_pad_count; i++) {
+                    int token = neg_visual_pad_pos[i];
+                    if (token >= 0 && token < negative_tokens)
+                        neg_image_pad_mask[token] = 1u;
+                }
+            }
+        } else if (request->negative_prompt && *request->negative_prompt) {
             if (!encode_text(s, request->negative_prompt, &negative,
                              &negative_tokens, local, sizeof(local))) {
                 qzi_set_error_fmt(error, error_cap,
@@ -1415,12 +1832,6 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         goto done;
     }
 
-    const uint32_t canvas_w = (uint32_t)request->width;
-    const uint32_t canvas_h = (uint32_t)request->height;
-    const int latent_w = request->width / 16;
-    const int latent_h = request->height / 16;
-    const size_t plane = (size_t)latent_h * latent_w;
-    const size_t canvas_pixels = (size_t)canvas_w * canvas_h;
     latent = (float *)malloc(QZEN_QWEN21_VAE_CHANNELS * plane *
                              sizeof(float));
     rgb = (uint8_t *)malloc(canvas_pixels * 3u);
@@ -1432,24 +1843,6 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
     }
 
     if (identity) {
-        /* Same even latent grid the visual tower just used. The identity
-         * weight selects a reference RESOLUTION, matching WanGP's
-         * image_refs_relative_size; reference_encode_max_side is the memory
-         * guard. Rounding to even cells keeps the 2x2 visual merge exact. */
-        const uint32_t cap = identity->reference_encode_max_side
-                           ? identity->reference_encode_max_side
-                           : s->reference_encode_cap;
-        int ref_lw = 0, ref_lh = 0;
-        identity_reference_grid(identity, latent_w, latent_h, cap,
-                                &ref_lw, &ref_lh);
-        const uint32_t ref_pixels = (uint32_t)ref_lw * (uint32_t)ref_lh;
-        identity_canvas = (uint8_t *)malloc((size_t)ref_pixels * 16u * 16u * 3u);
-        if (!identity_canvas) {
-            qzi_set_error(error, error_cap,
-                          "out of memory for the identity reference canvas");
-            status = QZI_ERR_OUT_OF_MEMORY;
-            goto done;
-        }
         for (uint32_t index = 0; index < identity->reference_count; index++) {
             bridge_emit(&bridge, "image encode", (int32_t)index,
                         (int32_t)identity->reference_count);
@@ -1459,18 +1852,9 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                 status = QZI_ERR_CANCELLED;
                 goto done;
             }
-            if (!resample_planar_cover(identity->reference_rgb[index],
-                                       identity->reference_widths[index],
-                                       identity->reference_heights[index],
-                                       (uint32_t)ref_lw * 16u,
-                                       (uint32_t)ref_lh * 16u, 3u,
-                                       identity_canvas)) {
-                qzi_set_error_fmt(error, error_cap,
-                                  "cannot fit identity reference %u",
-                                  (unsigned)index);
-                status = QZI_ERR_ENGINE;
-                goto done;
-            }
+            const int ref_lw = identity_widths[index];
+            const int ref_lh = identity_heights[index];
+            const uint32_t ref_pixels = (uint32_t)ref_lw * (uint32_t)ref_lh;
             identity_latents[index] = (float *)malloc(
                 (size_t)QZEN_QWEN21_VAE_CHANNELS * ref_pixels * sizeof(float));
             if (!identity_latents[index]) {
@@ -1481,8 +1865,8 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
             }
             local[0] = '\0';
             if (!qzen_qwen21_vae_encode(
-                    s->vae, identity_canvas, (int)(ref_lh * 16u),
-                    (int)(ref_lw * 16u), identity_latents[index],
+                    s->vae, visual_rgb[index], (int)visual_h[index],
+                    (int)visual_w[index], identity_latents[index],
                     local, sizeof(local))) {
                 qzi_set_error_fmt(error, error_cap,
                                   "identity reference VAE encode: %s", local);
@@ -1490,32 +1874,12 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                 goto done;
             }
             identity_ptrs[index] = identity_latents[index];
-            identity_heights[index] = ref_lh;
-            identity_widths[index] = ref_lw;
             bridge_emit(&bridge, "image encode", (int32_t)(index + 1),
                         (int32_t)identity->reference_count);
         }
     }
 
     if (edit_ref) {
-        /* The ABI hands over planar RGB8 at the reference's own size. WanGP
-         * cover-fits it to the output canvas first; when the sizes already
-         * match, pass the caller's buffer straight through so VAE encoding
-         * sees the original pixels without a resampling blur. Red Canvas
-         * outpainting instead cover-fits into the INNER source rectangle and
-         * surrounds it with opaque red (FF0000). */
-        const uint32_t margin_left = outpainting ? adv->margin_left : 0u;
-        const uint32_t margin_top = outpainting ? adv->margin_top : 0u;
-        const uint32_t inner_w = outpainting
-            ? canvas_w - adv->margin_left - adv->margin_right : canvas_w;
-        const uint32_t inner_h = outpainting
-            ? canvas_h - adv->margin_top - adv->margin_bottom : canvas_h;
-        const uint8_t *ref_planar = edit_ref->reference_rgb;
-        const uint8_t *mask_canvas = edit_ref->mask;
-        const int needs_fit = outpainting ||
-                              edit_ref->reference_width != canvas_w ||
-                              edit_ref->reference_height != canvas_h;
-
         bridge_emit(&bridge, "image encode", 0, 1);
         if (bridge.cancelled || qzi_cancelled(callbacks)) {
             qzi_set_error(error, error_cap,
@@ -1523,116 +1887,57 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
             status = QZI_ERR_CANCELLED;
             goto done;
         }
+        const int edit_lw = identity_widths[0];
+        const int edit_lh = identity_heights[0];
+        const size_t edit_plane = (size_t)edit_lw * edit_lh;
+        identity_latents[0] = (float *)malloc(
+            (size_t)QZEN_QWEN21_VAE_CHANNELS * edit_plane * sizeof(float));
         init_latent = (float *)malloc(QZEN_QWEN21_VAE_CHANNELS * plane *
                                       sizeof(float));
-        if (!init_latent) {
+        if (!identity_latents[0] || !init_latent) {
             qzi_set_error(error, error_cap,
                           "out of memory for the encoded reference latent");
             status = QZI_ERR_OUT_OF_MEMORY;
             goto done;
         }
-        if (outpainting) {
-            /* The mask marks the red margins as "regenerate" (255) and the
-             * source rectangle as "keep" (0), except where the user painted a
-             * white brush stroke. Margins are 32-aligned by the ABI, so they
-             * land exactly on latent-cell boundaries after the /16 grid. */
-            red_canvas = (uint8_t *)malloc(canvas_pixels * 3u);
-            canvas_mask = (uint8_t *)malloc(canvas_pixels);
-            if (!red_canvas || !canvas_mask) {
-                qzi_set_error(error, error_cap,
-                              "out of memory for the red outpainting canvas");
-                status = QZI_ERR_OUT_OF_MEMORY;
-                goto done;
-            }
-            memset(red_canvas, 0, canvas_pixels * 3u);
-            memset(red_canvas, 255, canvas_pixels); /* planar R channel */
-            memset(canvas_mask, 255, canvas_pixels);
-            if (!resample_planar_into(edit_ref->reference_rgb,
-                                      edit_ref->reference_width,
-                                      edit_ref->reference_height,
-                                      red_canvas, canvas_w, canvas_h,
-                                      margin_left, margin_top,
-                                      inner_w, inner_h, 3u)) {
-                qzi_set_error(error, error_cap,
-                    "cannot cover-fit the reference into the outpainting source rectangle");
-                status = QZI_ERR_ENGINE;
-                goto done;
-            }
-            ref_planar = red_canvas;
-            for (uint32_t y = 0; y < inner_h; y++)
-                memset(canvas_mask + (size_t)(margin_top + y) * canvas_w +
-                       margin_left, 0, inner_w);
-            if (edit_ref->mask &&
-                !resample_planar_into(edit_ref->mask,
-                                      edit_ref->reference_width,
-                                      edit_ref->reference_height,
-                                      canvas_mask, canvas_w, canvas_h,
-                                      margin_left, margin_top,
-                                      inner_w, inner_h, 1u)) {
-                qzi_set_error(error, error_cap,
-                    "cannot cover-fit the edit mask into the outpainting source rectangle");
-                status = QZI_ERR_ENGINE;
-                goto done;
-            }
-            mask_canvas = canvas_mask;
-        } else if (needs_fit) {
-            reference = (uint8_t *)malloc(canvas_pixels * 3u);
-            if (!reference) {
-                qzi_set_error(error, error_cap,
-                              "out of memory for the resampled reference");
-                status = QZI_ERR_OUT_OF_MEMORY;
-                goto done;
-            }
-            if (!resample_planar_cover(edit_ref->reference_rgb,
-                                       edit_ref->reference_width,
-                                       edit_ref->reference_height,
-                                       canvas_w, canvas_h, 3u, reference)) {
-                qzi_set_error(error, error_cap,
-                              "cannot cover-fit the reference image");
-                status = QZI_ERR_ENGINE;
-                goto done;
-            }
-            ref_planar = reference;
-            if (edit_ref->mask) {
-                /* The painted mask lives at reference resolution and must follow
-                 * exactly the same crop as the reference, or the white "regenerate"
-                 * region would be offset from what the user actually sees. */
-                canvas_mask = (uint8_t *)malloc(canvas_pixels);
-                if (!canvas_mask) {
-                    qzi_set_error(error, error_cap,
-                                  "out of memory for the resampled mask");
-                    status = QZI_ERR_OUT_OF_MEMORY;
-                    goto done;
-                }
-                if (!resample_planar_cover(edit_ref->mask,
-                                           edit_ref->reference_width,
-                                           edit_ref->reference_height,
-                                           canvas_w, canvas_h, 1u,
-                                           canvas_mask)) {
-                    qzi_set_error(error, error_cap,
-                                  "cannot cover-fit the edit mask");
-                    status = QZI_ERR_ENGINE;
-                    goto done;
-                }
-                mask_canvas = canvas_mask;
-            }
-        }
-
-        /* The VAE's 4th input channel is opaque alpha, not the inpainting
-         * mask: qzen_qwen21_vae_encode() fills it internally. The returned
-         * latent is already normalised with the checkpoint's mean/std, which
-         * is the space the Euler sampler integrates. */
         local[0] = '\0';
-        if (!encode_reference_capped(s->vae, ref_planar, canvas_w, canvas_h,
-                                     s->reference_encode_cap,
-                                     latent_w, latent_h, init_latent,
-                                     local, sizeof(local))) {
+        if (!qzen_qwen21_vae_encode(s->vae, visual_rgb[0], (int)visual_h[0],
+                                    (int)visual_w[0], identity_latents[0],
+                                    local, sizeof(local))) {
             qzi_set_error_fmt(error, error_cap,
                               "reference VAE encode: %s", local);
             status = QZI_ERR_ENGINE;
             goto done;
         }
-        if (mask_canvas) {
+        identity_ptrs[0] = identity_latents[0];
+        if (edit_lw == latent_w && edit_lh == latent_h) {
+            memcpy(init_latent, identity_latents[0],
+                   (size_t)QZEN_QWEN21_VAE_CHANNELS * plane * sizeof(float));
+        } else {
+            /* Bilinear upsample the capped condition latent to target grid. */
+            for (int c = 0; c < QZEN_QWEN21_VAE_CHANNELS; c++) {
+                const float *src = identity_latents[0] + (size_t)c * edit_plane;
+                float *dst = init_latent + (size_t)c * plane;
+                for (int y = 0; y < latent_h; y++) {
+                    double sy = edit_lh > 1 ? (double)y * (edit_lh - 1) / (latent_h - 1) : 0.0;
+                    int y0 = (int)sy;
+                    int y1 = y0 + 1 < edit_lh ? y0 + 1 : y0;
+                    double fy = sy - y0;
+                    for (int x = 0; x < latent_w; x++) {
+                        double sx = edit_lw > 1 ? (double)x * (edit_lw - 1) / (latent_w - 1) : 0.0;
+                        int x0 = (int)sx;
+                        int x1 = x0 + 1 < edit_lw ? x0 + 1 : x0;
+                        double fx = sx - x0;
+                        double v = src[(size_t)y0 * edit_lw + x0] * (1 - fx) * (1 - fy) +
+                                   src[(size_t)y0 * edit_lw + x1] * fx * (1 - fy) +
+                                   src[(size_t)y1 * edit_lw + x0] * (1 - fx) * fy +
+                                   src[(size_t)y1 * edit_lw + x1] * fx * fy;
+                        dst[(size_t)y * latent_w + x] = (float)v;
+                    }
+                }
+            }
+        }
+        if (edit_mask_canvas) {
             latent_mask = (uint8_t *)malloc(plane);
             if (!latent_mask) {
                 qzi_set_error(error, error_cap,
@@ -1640,7 +1945,7 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                 status = QZI_ERR_OUT_OF_MEMORY;
                 goto done;
             }
-            if (!downsample_mask(mask_canvas, canvas_w, canvas_h,
+            if (!downsample_mask(edit_mask_canvas, canvas_w, canvas_h,
                                  latent_w, latent_h, latent_mask)) {
                 qzi_set_error(error, error_cap,
                               "cannot downsample the edit mask to the latent grid");
@@ -1654,6 +1959,195 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
                           "cancelled during reference encoding");
             status = QZI_ERR_CANCELLED;
             goto done;
+        }
+    }
+
+    if (control) {
+        /* Qwen-Image 2.1 Fun ControlNet-Union (VACE-style 129-channel
+         * conditioning), following VideoX-Fun pipeline_qwenimage21_control.py:
+         *   mask_condition  = mask >= 0.5                (all ones without one)
+         *   keep (latent)   = nearest(1 - mask_condition) (1 = keep, 0 = regenerate)
+         *   inpaint_image   = inpaint_rgb * (mask_condition < 0.5)
+         *   control_latents = vae.encode(control_rgb)    (zeros without one)
+         *   inpaint_latents = vae.encode(inpaint_image)  (zeros without one)
+         *   context[t]      = [control_latents(64) | keep(1) | inpaint_latents(64)]
+         * Tokens are the plain spatial flatten of the 1/16 latent grid, and the
+         * SAME context is handed to both CFG passes. Mask, control image and
+         * inpaint source are cover-fitted independently to the output canvas. */
+        const int encodes = (control->control_rgb ? 1 : 0) +
+                            (control->inpaint_rgb ? 1 : 0);
+        int encoded = 0;
+        const uint8_t *mask_condition = NULL;
+        if (control->mask) {
+            if (control->mask_width != canvas_w ||
+                control->mask_height != canvas_h) {
+                control_mask_canvas = (uint8_t *)malloc(canvas_pixels);
+                if (!control_mask_canvas) {
+                    qzi_set_error(error, error_cap,
+                                  "out of memory for the cover-fit ControlNet mask");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_cover(control->mask,
+                                           control->mask_width,
+                                           control->mask_height,
+                                           canvas_w, canvas_h, 1u,
+                                           control_mask_canvas)) {
+                    qzi_set_error(error, error_cap,
+                                  "cannot cover-fit the ControlNet mask");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                mask_condition = control_mask_canvas;
+            } else {
+                mask_condition = control->mask;
+            }
+        }
+
+        control_latent = (float *)calloc(
+            (size_t)QZEN_QWEN21_VAE_CHANNELS * plane, sizeof(float));
+        inpaint_latent = (float *)calloc(
+            (size_t)QZEN_QWEN21_VAE_CHANNELS * plane, sizeof(float));
+        mask_keep = (float *)calloc(plane, sizeof(float));
+        control_context = (float *)malloc(plane * QZEN_QWEN21_CONTROL_DIM *
+                                          sizeof(float));
+        if (!control_latent || !inpaint_latent || !mask_keep || !control_context) {
+            qzi_set_error(error, error_cap,
+                          "out of memory for the ControlNet conditioning buffers");
+            status = QZI_ERR_OUT_OF_MEMORY;
+            goto done;
+        }
+
+        /* Keep mask on the latent grid: 1 where the user's mask is black
+         * (< 0.5), 0 where it is white (regenerate). PyTorch's nearest
+         * resize by an exact 16x factor samples the top-left pixel of each
+         * 16x16 cell, so that is the pixel read here. Without a mask the
+         * upstream condition is all ones, i.e. keep = 0 everywhere. */
+        if (mask_condition) {
+            for (int ly = 0; ly < latent_h; ly++) {
+                const uint8_t *row =
+                    mask_condition + (size_t)(ly * 16) * canvas_w;
+                for (int lx = 0; lx < latent_w; lx++)
+                    mask_keep[(size_t)ly * latent_w + lx] =
+                        row[lx * 16] >= 128u ? 0.0f : 1.0f;
+            }
+        }
+
+        if (control->control_rgb) {
+            const uint8_t *control_rgb = control->control_rgb;
+            if (bridge.cancelled || qzi_cancelled(callbacks)) {
+                qzi_set_error(error, error_cap,
+                              "cancelled during control encoding");
+                status = QZI_ERR_CANCELLED;
+                goto done;
+            }
+            if (control->control_width != canvas_w ||
+                control->control_height != canvas_h) {
+                control_canvas = (uint8_t *)malloc(canvas_pixels * 3u);
+                if (!control_canvas) {
+                    qzi_set_error(error, error_cap,
+                                  "out of memory for the cover-fit control image");
+                    status = QZI_ERR_OUT_OF_MEMORY;
+                    goto done;
+                }
+                if (!resample_planar_cover(control->control_rgb,
+                                           control->control_width,
+                                           control->control_height,
+                                           canvas_w, canvas_h, 3u,
+                                           control_canvas)) {
+                    qzi_set_error(error, error_cap,
+                                  "cannot cover-fit the ControlNet control image");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+                control_rgb = control_canvas;
+            }
+            bridge_emit(&bridge, "image encode", encoded, encodes);
+            local[0] = '\0';
+            if (!encode_reference_capped(s->vae, control_rgb, canvas_w,
+                                         canvas_h, s->reference_encode_cap,
+                                         latent_w, latent_h, control_latent,
+                                         local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap,
+                                  "control image VAE encode: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            encoded++;
+        }
+
+        if (control->inpaint_rgb) {
+            /* Always copy into a private canvas: the regenerate region is
+             * zeroed in place and the caller's pixels must stay untouched. */
+            inpaint_canvas = (uint8_t *)malloc(canvas_pixels * 3u);
+            if (!inpaint_canvas) {
+                qzi_set_error(error, error_cap,
+                              "out of memory for the ControlNet inpaint image");
+                status = QZI_ERR_OUT_OF_MEMORY;
+                goto done;
+            }
+            if (control->inpaint_width != canvas_w ||
+                control->inpaint_height != canvas_h) {
+                if (!resample_planar_cover(control->inpaint_rgb,
+                                           control->inpaint_width,
+                                           control->inpaint_height,
+                                           canvas_w, canvas_h, 3u,
+                                           inpaint_canvas)) {
+                    qzi_set_error(error, error_cap,
+                                  "cannot cover-fit the ControlNet inpaint image");
+                    status = QZI_ERR_ENGINE;
+                    goto done;
+                }
+            } else {
+                memcpy(inpaint_canvas, control->inpaint_rgb,
+                       canvas_pixels * 3u);
+            }
+            if (mask_condition) {
+                /* VideoX-Fun masks init_image in [-1, 1] VAE input space:
+                 * init_image * (mask < 0.5) -> 0.0 in [-1, 1], which is
+                 * mid-gray (128) in uint8, NOT 0 (-1.0 black). */
+                for (size_t p = 0; p < canvas_pixels; p++) {
+                    if (mask_condition[p] < 128u) continue;
+                    inpaint_canvas[p] = 128u;
+                    inpaint_canvas[canvas_pixels + p] = 128u;
+                    inpaint_canvas[2u * canvas_pixels + p] = 128u;
+                }
+            }
+            if (bridge.cancelled || qzi_cancelled(callbacks)) {
+                qzi_set_error(error, error_cap,
+                              "cancelled during inpaint encoding");
+                status = QZI_ERR_CANCELLED;
+                goto done;
+            }
+            bridge_emit(&bridge, "image encode", encoded, encodes);
+            local[0] = '\0';
+            if (!encode_reference_capped(s->vae, inpaint_canvas, canvas_w,
+                                         canvas_h, s->reference_encode_cap,
+                                         latent_w, latent_h, inpaint_latent,
+                                         local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap,
+                                  "ControlNet inpaint VAE encode: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            encoded++;
+        }
+        if (bridge.cancelled || qzi_cancelled(callbacks)) {
+            qzi_set_error(error, error_cap,
+                          "cancelled during control encoding");
+            status = QZI_ERR_CANCELLED;
+            goto done;
+        }
+
+        /* Interleave the channel-major latents into the token-major context
+         * rows the DiT's control_img_in projection expects. */
+        for (size_t t = 0; t < plane; t++) {
+            float *row = control_context + t * QZEN_QWEN21_CONTROL_DIM;
+            for (int c = 0; c < QZEN_QWEN21_VAE_CHANNELS; c++) {
+                row[c] = control_latent[(size_t)c * plane + t];
+                row[65 + c] = inpaint_latent[(size_t)c * plane + t];
+            }
+            row[64] = mask_keep[t];
         }
     }
 
@@ -1683,12 +2177,15 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         latent_h, latent_w, sigmas, steps, guidance,
         init_latent, strength, latent_mask, masking_strength,
         outpainting, lanpaint_steps, lanpaint_seed, alpha,
-        identity ? identity_ptrs : NULL,
-        identity ? identity_heights : NULL,
-        identity ? identity_widths : NULL,
-        identity ? (int)identity->reference_count : 0,
+        visual_ref_count > 0 ? identity_ptrs : NULL,
+        visual_ref_count > 0 ? identity_heights : NULL,
+        visual_ref_count > 0 ? identity_widths : NULL,
+        visual_ref_count,
         image_pad_mask,
-        qwen21_should_cancel, &bridge
+        qwen21_should_cancel, &bridge,
+        control ? control_context : NULL,
+        control ? control->control_scale : 0.0f,
+        neg_image_pad_mask
     };
     local[0] = '\0';
     if (!qzen_qwen21_pipeline_run_ex(s->dit, s->vae, &sample, rgb,
@@ -1707,6 +2204,13 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
         qzi_set_error(error, error_cap, "cancelled during denoising");
         status = QZI_ERR_CANCELLED;
         goto done;
+    }
+    if (outpainting && red_canvas) {
+        const uint32_t inner_w = canvas_w - adv->margin_left - adv->margin_right;
+        const uint32_t inner_h = canvas_h - adv->margin_top - adv->margin_bottom;
+        restore_outpainting_source(rgb, alpha, red_canvas, edit_mask_canvas,
+                                   canvas_w, canvas_h, adv->margin_left,
+                                   adv->margin_top, inner_w, inner_h);
     }
 
     bridge_emit(&bridge, "encode", 0, 1);
@@ -1728,14 +2232,25 @@ static qzi_status qzen_generate_qwen21_impl(void *context,
     if (status == QZI_OK) s->served++;
 
 done:
-    for (uint32_t index = 0; index < QZI_MAX_IDENTITY_REFS; index++)
+    free(control_context);
+    free(control_latent);
+    free(inpaint_latent);
+    free(mask_keep);
+    free(control_canvas);
+    free(inpaint_canvas);
+    free(control_mask_canvas);
+    for (uint32_t index = 0; index < QZI_MAX_IDENTITY_REFS; index++) {
         free(identity_latents[index]);
+        free(visual_slots[index]);
+    }
     free(identity_canvas);
     if (s->vision) { qzen_qwen21_vision_close(s->vision); s->vision = NULL; }
     free(visual_canvas);
     free(visual_merged);
     free(visual_pad_pos);
+    free(neg_visual_pad_pos);
     free(image_pad_mask);
+    free(neg_image_pad_mask);
     for (int i = 0; i < 3; i++) free(visual_deep[i]);
     free(latent_mask);
     free(canvas_mask);
@@ -1758,8 +2273,8 @@ static qzi_status qzen_generate_qwen21(void *context,
                                        qzi_image *out_image,
                                        char *error, size_t error_cap)
 {
-    return qzen_generate_qwen21_impl(context, request, NULL, NULL, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_qwen21_impl(context, request, NULL, NULL, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 static qzi_status qzen_generate_qwen21_edit(void *context,
@@ -1768,8 +2283,8 @@ static qzi_status qzen_generate_qwen21_edit(void *context,
                                             qzi_image *out_image,
                                             char *error, size_t error_cap)
 {
-    return qzen_generate_qwen21_impl(context, NULL, request, NULL, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_qwen21_impl(context, NULL, request, NULL, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 /* Third additive ABI v1 slot: advanced editing still goes through the very
@@ -1781,8 +2296,8 @@ static qzi_status qzen_generate_qwen21_edit_ex(void *context,
                                                qzi_image *out_image,
                                                char *error, size_t error_cap)
 {
-    return qzen_generate_qwen21_impl(context, NULL, NULL, request, NULL, callbacks,
-                                     out_image, error, error_cap);
+    return qzen_generate_qwen21_impl(context, NULL, NULL, request, NULL, NULL,
+                                     callbacks, out_image, error, error_cap);
 }
 
 /* Fifth additive ABI v1 slot: Qwen-Image 2.1 identity reference (WanGP
@@ -1799,7 +2314,24 @@ static qzi_status qzen_generate_qwen21_identity_ref(
                         char *error, size_t error_cap)
 {
     return qzen_generate_qwen21_impl(context, &request->base, NULL, NULL,
-                                     request, callbacks, out_image,
+                                     request, NULL, callbacks, out_image,
+                                     error, error_cap);
+}
+
+/* Ninth additive ABI v1 slot: Qwen-Image 2.1 Fun ControlNet-Union. The
+ * conditioning is VACE-style (control latent + keep mask + inpaint latent)
+ * and composes with the DiT's LoRA merge because the control blocks live
+ * beside, not inside, the 32 base blocks. `control->base.lora` therefore
+ * applies to the base DiT exactly as for t2i. */
+static qzi_status qzen_generate_qwen21_control(
+                        void *context,
+                        const qzi_qwen21_control_request *request,
+                        const qzi_callbacks *callbacks,
+                        qzi_image *out_image,
+                        char *error, size_t error_cap)
+{
+    return qzen_generate_qwen21_impl(context, &request->base, NULL, NULL,
+                                     NULL, request, callbacks, out_image,
                                      error, error_cap);
 }
 
@@ -2065,12 +2597,13 @@ static qzi_status qzen_generate_zimage_impl(void *context,
         }
 
         if (inpaint) {
-            /* WanGP models/z_image/pipeline_z_image.py, control_in_dim == 33:
-             *   inpaint_image  = control_image * (1 - inpaint_mask)
+            /* ComfyUI ZImageControlPatch (nodes_model_patch.py):
+             *   inpaint_image  = (source - 0.5) * (1 - mask) + 0.5 (mid-gray 128 in masked area)
              *   inpaint_latent = vae.encode(inpaint_image)
              *   keep_mask      = 1 - mask, on the 1/8 latent grid
-             * The control image and the mask are cover-fitted independently so
-             * either may have a different source resolution. */
+             *   control_latent = vae.encode(mid-gray 128) for pure inpainting so
+             *                    the control branch does not lock the masked area
+             *                    to the old pixels. */
             const uint8_t *mask_pixels = inpaint->mask;
             if (inpaint->mask_width != width ||
                 inpaint->mask_height != height) {
@@ -2101,13 +2634,29 @@ static qzi_status qzen_generate_zimage_impl(void *context,
                 status = QZI_ERR_OUT_OF_MEMORY;
                 goto done;
             }
+            /* Encode neutral mid-gray (128 = ~0.0 in [-1, 1]) for control_latent
+             * so pure inpainting does not fight the prompt inside the mask. */
+            memset(inpaint_rgb, 128, 3u * plane);
+            local[0] = '\0';
+            if (!qzen_zvae_encode(vae, inpaint_rgb, width, height,
+                                  control_latent, local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap,
+                                  "neutral control VAE encode: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+
+            /* WanGP / ComfyUI mask in [-1, 1] VAE input space:
+             * (src - 127.5) * keep + 127.5 so masked pixels become mid-gray 128. */
             for (uint32_t c = 0; c < 3u; c++) {
                 const uint8_t *src = guide_rgb + (size_t)c * plane;
                 uint8_t *dst = inpaint_rgb + (size_t)c * plane;
                 for (size_t p = 0; p < plane; p++) {
                     const double keep =
                         (255.0 - (double)mask_pixels[p]) / 255.0;
-                    dst[p] = (uint8_t)((double)src[p] * keep + 0.5);
+                    const double v =
+                        ((double)src[p] - 127.5) * keep + 127.5;
+                    dst[p] = (uint8_t)(v < 0.0 ? 0.0 : v > 255.0 ? 255.0 : v + 0.5);
                 }
             }
 
@@ -2140,10 +2689,33 @@ static qzi_status qzen_generate_zimage_impl(void *context,
                 s->z_control, control_latent, keep_mask, inpaint_latent,
                 lh, lw, local, sizeof(local));
         } else {
+            /* ComfyUI ZImageControlPatch: for ControlNet-only (no inpaint),
+             * the inpaint latent branch is VAE-encoded mid-gray (128 = 0.0 in
+             * [-1, 1]) and keep_mask is all zeros. */
+            const size_t plane = (size_t)width * height;
+            inpaint_rgb = (uint8_t *)malloc(3u * plane);
+            inpaint_latent =
+                (float *)malloc((size_t)16 * lh * lw * sizeof(float));
+            keep_mask = (float *)calloc((size_t)lh * lw, sizeof(float));
+            if (!inpaint_rgb || !inpaint_latent || !keep_mask) {
+                qzi_set_error(error, error_cap,
+                              "out of memory for the neutral inpaint latent");
+                status = QZI_ERR_OUT_OF_MEMORY;
+                goto done;
+            }
+            memset(inpaint_rgb, 128, 3u * plane);
             local[0] = '\0';
-            control_context = qzen_zpipe_control_context(s->z_control,
-                                                         control_latent, lh, lw,
-                                                         local, sizeof(local));
+            if (!qzen_zvae_encode(vae, inpaint_rgb, width, height,
+                                  inpaint_latent, local, sizeof(local))) {
+                qzi_set_error_fmt(error, error_cap,
+                                  "neutral inpaint VAE encode: %s", local);
+                status = QZI_ERR_ENGINE;
+                goto done;
+            }
+            local[0] = '\0';
+            control_context = qzen_zpipe_control_context_ex(
+                s->z_control, control_latent, keep_mask, inpaint_latent,
+                lh, lw, local, sizeof(local));
         }
         if (!control_context) {
             qzi_set_error_fmt(error, error_cap, "control context: %s", local);
@@ -2454,7 +3026,8 @@ static const qzi_backend qzen_vtable = {
     qzen_set_memory_profile,
     qzen_generate_zimage_lora,
     qzen_generate_zimage_control_lora,
-    qzen_generate_zimage_inpaint_lora
+    qzen_generate_zimage_inpaint_lora,
+    qzen_generate_qwen21_control
 };
 
 const qzi_backend *qzi_real_backend(void)

@@ -56,6 +56,7 @@ internal sealed class NativeConfigScope : IDisposable
         (QziConfig.ZImageLoraDirectoryVariable, o => o.ZImageLoraDirectory),
         (QziConfig.NunchakuDirectoryVariable, o => o.ZImageNunchakuDirectory),
         (QziConfig.ZImageControlDirectoryVariable, o => o.ZImageControlDirectory),
+        (QziConfig.Qwen21ControlDirectoryVariable, o => o.Qwen21ControlDirectory),
         (QziConfig.ZImageDitDirectoryVariable, o => o.ZImageDitDirectory),
         (QziConfig.ZImageVaeDirectoryVariable, o => o.ZImageVaeDirectory),
         (QziConfig.ZImageTextDirectoryVariable, o => o.ZImageTextDirectory),

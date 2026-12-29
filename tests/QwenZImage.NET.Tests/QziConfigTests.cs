@@ -145,6 +145,7 @@ public class QziConfigTests : IDisposable
     {
         QziConfig config = Write("""
             { "qwen21_lora_dir": "/packs/loras",
+              "qwen21_control_dir": "/packs/qwen21-control",
               "zimage_lora_dir": "/packs/zimage-loras",
               "zimage_nunchaku_dir": "/packs/svdq",
               "zimage_control_dir": "/packs/control-union" }
@@ -152,6 +153,7 @@ public class QziConfigTests : IDisposable
 
         QziClientOptions options = config.ToClientOptions();
         Assert.Equal("/packs/loras", options.Qwen21LoraDirectory);
+        Assert.Equal("/packs/qwen21-control", options.Qwen21ControlDirectory);
         Assert.Equal("/packs/zimage-loras", options.ZImageLoraDirectory);
         Assert.Equal("/packs/svdq", options.ZImageNunchakuDirectory);
         Assert.Equal("/packs/control-union", options.ZImageControlDirectory);
@@ -165,12 +167,14 @@ public class QziConfigTests : IDisposable
         // must survive all the way into QziClientOptions.
         QziConfig config = new QziConfig()
             .With("qwen21_lora_dir", "/overridden/loras")
+            .With("qwen21_control_dir", "/overridden/qwen21-control")
             .With("zimage_lora_dir", "/overridden/zimage-loras")
             .With("zimage_nunchaku_dir", "/overridden/svdq")
             .With("zimage_control_dir", "/overridden/control-union");
 
         QziClientOptions options = config.ToClientOptions();
         Assert.Equal("/overridden/loras", options.Qwen21LoraDirectory);
+        Assert.Equal("/overridden/qwen21-control", options.Qwen21ControlDirectory);
         Assert.Equal("/overridden/zimage-loras", options.ZImageLoraDirectory);
         Assert.Equal("/overridden/svdq", options.ZImageNunchakuDirectory);
         Assert.Equal("/overridden/control-union", options.ZImageControlDirectory);
@@ -208,6 +212,25 @@ public class QziConfigTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable(QziConfig.ZImageLoraDirectoryVariable, original);
+        }
+    }
+
+    [Fact]
+    public void Qwen21_Control_Environment_Override_Wins_Over_The_File()
+    {
+        Write("""{ "qwen21_control_dir": "/from-file/qwen21-control" }""");
+        string? original = Environment.GetEnvironmentVariable(
+            QziConfig.Qwen21ControlDirectoryVariable);
+        try
+        {
+            Environment.SetEnvironmentVariable(QziConfig.Qwen21ControlDirectoryVariable,
+                                               "/from-env/qwen21-control");
+            QziClientOptions options = QziClientOptions.FromConfig(_path);
+            Assert.Equal("/from-env/qwen21-control", options.Qwen21ControlDirectory);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(QziConfig.Qwen21ControlDirectoryVariable, original);
         }
     }
 

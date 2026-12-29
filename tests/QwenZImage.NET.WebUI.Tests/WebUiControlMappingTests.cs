@@ -165,15 +165,33 @@ public class WebUiControlMappingTests
     }
 
     [Fact]
-    public void Control_Is_Rejected_On_Qwen21_And_Is_Mutually_Exclusive_With_Editing()
+    public void Control_On_Qwen21_Maps_To_Qwen21Control_And_Is_Mutually_Exclusive_With_Editing()
     {
-        ArgumentException ex = Assert.Throws<ArgumentException>(() => RequestMapper.ToOptions(
-            ControlRequest("qwen21")));
-        Assert.Contains("Z-Image", ex.Message);
+        // Ninth additive ABI v1 increment: Qwen-Image 2.1 has its own
+        // ControlNet (VACE-style Union), so a control image on qwen21 no
+        // longer falls into the Z-Image branch.
+        Qwen21ControlOptions options = Assert.IsType<Qwen21ControlOptions>(
+            RequestMapper.ToOptions(ControlRequest("qwen21")));
+        Assert.Equal(GenerationModel.Qwen21, options.Model);
+        Assert.Equal("pose", options.ControlType);
+        Assert.Equal(0.65f, options.ControlScale);
+        Assert.NotNull(options.ControlImage);
+        Assert.Null(options.InpaintImage);
 
-        GenerateRequest both = ControlRequest();
-        both.ReferenceImage = ControlPng(); // a reference would also opt into editing
+        // Still mutually exclusive with image editing and identity reference.
+        GenerateRequest both = ControlRequest("qwen21");
+        both.ReferenceImage = ControlPng();
         Assert.Throws<ArgumentException>(() => RequestMapper.ToOptions(both));
+
+        GenerateRequest identity = ControlRequest("qwen21");
+        identity.IdentityRefs = [ControlPng()];
+        Assert.Throws<ArgumentException>(() => RequestMapper.ToOptions(identity));
+
+        // Plain zimage + reference still opts into Z-Image editing, and
+        // control on zimage stays Z-Image ControlNet.
+        GenerateRequest zimageBoth = ControlRequest();
+        zimageBoth.ReferenceImage = ControlPng();
+        Assert.Throws<ArgumentException>(() => RequestMapper.ToOptions(zimageBoth));
     }
 
     [Fact]

@@ -61,7 +61,7 @@ public class ModelDownloadsTests : IDisposable
     public void Every_Url_Is_A_WanGP_HuggingFace_Resolve_Main_Link()
     {
         IReadOnlyList<ModelGroup> groups = ModelManifest.Groups;
-        Assert.Equal(7, groups.Count);
+        Assert.Equal(8, groups.Count);
         Assert.Equal(groups.Count, groups.Select(g => g.Id).Distinct().Count());
 
         ModelFile[] files = groups.SelectMany(g => g.Files).ToArray();
@@ -74,14 +74,22 @@ public class ModelDownloadsTests : IDisposable
             Assert.NotEmpty(file.Variants);
             foreach (ModelVariant variant in file.Variants)
             {
-                Assert.StartsWith(ModelManifest.HuggingFacePrefix, variant.Url);
-                Assert.Contains("/resolve/main/", variant.Url);
+                if (variant.Url.StartsWith(ModelManifest.HuggingFacePrefix, StringComparison.Ordinal))
+                {
+                    Assert.Contains("/resolve/main/", variant.Url);
+                }
+                else
+                {
+                    // ModelScope-hosted checkpoints (Qwen-Image 2.1 ControlNet-Union).
+                    Assert.StartsWith("https://modelscope.cn/models/", variant.Url);
+                    Assert.Contains("/resolve/master/", variant.Url);
+                }
                 Assert.True(variant.Size > 0, $"{file.Id}/{variant.Id} has no size");
                 Assert.Equal(variant.Id, ModelCatalog.PickVariant(file, variant.Id).Id);
             }
         }
         Assert.All(groups, g => Assert.Contains(g.ConfigKey,
-            new[] { "qwen21_dir", "qwen21_lora_dir", "zimage_dir",
+            new[] { "qwen21_dir", "qwen21_lora_dir", "qwen21_control_dir", "zimage_dir",
                     "zimage_nunchaku_dir", "zimage_control_dir", "zimage_lora_dir",
                     "preprocess_dir" }));
     }
@@ -95,6 +103,12 @@ public class ModelDownloadsTests : IDisposable
         Assert.Equal(url, ModelManifest.ResolveUrl(url, null));
         Assert.Throws<ArgumentException>(() => ModelManifest.ResolveUrl(url, "file:///tmp"));
         Assert.Throws<ArgumentException>(() => ModelManifest.ResolveUrl(url, "not a url"));
+
+        // ModelScope-hosted entries are returned verbatim; the HF mirror never applies.
+        const string modelScope =
+            "https://modelscope.cn/models/PAI/Qwen-Image-2.1-Fun-Controlnet-Union/resolve/master/Qwen-Image-2.1-Fun-Controlnet-Union.safetensors";
+        Assert.Equal(modelScope, ModelManifest.ResolveUrl(modelScope, "https://hf-mirror.com/"));
+        Assert.Equal(modelScope, ModelManifest.ResolveUrl(modelScope, null));
     }
 
     [Fact]
@@ -125,7 +139,7 @@ public class ModelDownloadsTests : IDisposable
         using (downloads)
         {
             ModelCatalogSnapshot snapshot = catalog.Snapshot();
-            Assert.Equal(7, snapshot.Groups.Count);
+            Assert.Equal(8, snapshot.Groups.Count);
             Assert.Equal(_configPath, snapshot.ConfigPath);
             Assert.Equal(_configPath, snapshot.ConfigTargetPath);
             Assert.True(snapshot.ConfigExists);
@@ -139,13 +153,16 @@ public class ModelDownloadsTests : IDisposable
             {
                 Assert.Contains("curl -L -C -", v.CurlCommand);
                 Assert.Contains(v.Url, v.CurlCommand);
-                Assert.StartsWith(ModelManifest.HuggingFacePrefix, v.Url);
+                Assert.True(
+                    v.Url.StartsWith(ModelManifest.HuggingFacePrefix, StringComparison.Ordinal) ||
+                    v.Url.StartsWith("https://modelscope.cn/models/", StringComparison.Ordinal));
             });
 
             string guide = catalog.BuildManualGuide();
             Assert.Contains("curl -L -C -", guide);
             Assert.Contains("## 2. Point the config file", guide);
             Assert.Contains("Z-Image-Turbo-Fun-Controlnet-Union2.1", guide);
+            Assert.Contains("Qwen-Image-2.1-Fun-Controlnet-Union", guide);
         }
     }
 
@@ -235,11 +252,17 @@ public class ModelDownloadsTests : IDisposable
         {
             ModelCatalogSnapshot snapshot = catalog.Snapshot();
             Assert.Equal("https://hf-mirror.com", snapshot.Mirror);
-            Assert.All(snapshot.Groups.SelectMany(g => g.Files).SelectMany(f => f.Variants),
+            ModelVariantStatus[] variants = snapshot.Groups
+                .SelectMany(g => g.Files).SelectMany(f => f.Variants).ToArray();
+            Assert.All(variants.Where(v => v.SourceUrl.StartsWith(ModelManifest.HuggingFacePrefix, StringComparison.Ordinal)),
                 v => Assert.StartsWith("https://hf-mirror.com/", v.Url));
-            // A mirror must never hide the exact WanGP address from the manual guide.
-            Assert.All(snapshot.Groups.SelectMany(g => g.Files).SelectMany(f => f.Variants),
-                v => Assert.StartsWith(ModelManifest.HuggingFacePrefix, v.SourceUrl));
+            // ModelScope entries stay untouched by the HF mirror.
+            Assert.All(variants.Where(v => v.SourceUrl.StartsWith("https://modelscope.cn/", StringComparison.Ordinal)),
+                v => Assert.Equal(v.SourceUrl, v.Url));
+            // A mirror must never hide the exact upstream address from the manual guide.
+            Assert.All(variants, v => Assert.True(
+                v.SourceUrl.StartsWith(ModelManifest.HuggingFacePrefix, StringComparison.Ordinal) ||
+                v.SourceUrl.StartsWith("https://modelscope.cn/", StringComparison.Ordinal)));
             string guide = catalog.BuildManualGuide();
             Assert.Contains("https://hf-mirror.com/", guide);
             Assert.Contains("WanGP source URL", guide);
@@ -261,7 +284,7 @@ public class ModelDownloadsTests : IDisposable
             Assert.False(preview.Applied);
             Assert.Null(preview.BackupPath);
             Assert.Equal(before, File.ReadAllText(_configPath));
-            Assert.Equal(7, preview.Keys.Count);
+            Assert.Equal(8, preview.Keys.Count);
             Assert.True(preview.RestartRequired);
 
             ModelConfigApplyResult applied = ModelConfigWriter.Run(config, catalog, apply: true);

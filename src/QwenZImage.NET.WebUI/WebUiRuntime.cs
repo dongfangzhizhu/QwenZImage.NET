@@ -113,6 +113,7 @@ public sealed class WebUiConfig
             ZImageDirectory = model ?? baseline.ZImageDirectory,
             CacheDirectory = cache ?? baseline.CacheDirectory,
             Qwen21LoraDirectory = baseline.Qwen21LoraDirectory,
+            Qwen21ControlDirectory = baseline.Qwen21ControlDirectory,
             ZImageNunchakuDirectory = baseline.ZImageNunchakuDirectory,
             ZImageControlDirectory = baseline.ZImageControlDirectory,
             ZImageLoraDirectory = baseline.ZImageLoraDirectory,

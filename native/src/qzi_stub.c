@@ -34,6 +34,10 @@ typedef struct stub_state {
     char   tier[16];
     char   lora[QZI_LORA_NAME_MAX + 1];
     float  lora_scale;
+    /* Whether the last Qwen-Image 2.1 request carried ControlNet weights: the
+     * real backend lazily loads the 7 GiB control pack and mirrors a
+     * "model load" phase on the transition. */
+    int    qwen21_control;
     /* Switching between plain Z-Image and the ControlNet Union pack reloads
      * the DiT on the real backend; mirror that phase here. LoRA adapters are
      * tracked separately from the Qwen-Image 2.1 adapter state above. */
@@ -97,6 +101,7 @@ static uint64_t config_fingerprint(const qzi_engine_config *config)
     static const char *const names[] = {
         "QZI_CONFIG", "QZI_QWEN21_DIR", "QZI_ZIMAGE_DIR",
         "QZI_QWEN21_LORA_DIR", "QZI_ZIMAGE_LORA_DIR",
+        "QZI_QWEN21_CONTROL_DIR",
         "QZI_ZIMAGE_NUNCHAKU_DIR",
         "QZI_ZIMAGE_CONTROL_DIR", "QZI_ZIMAGE_DIT_DIR",
         "QZI_ZIMAGE_VAE_DIR", "QZI_ZIMAGE_TEXT_DIR",
@@ -564,6 +569,111 @@ static qzi_status stub_generate_qwen21_identity_ref(
     return QZI_OK;
 }
 
+/* Ninth additive ABI v1 increment: Qwen-Image 2.1 Fun ControlNet-Union.
+ * Every control input (control image, inpaint source, mask), the canonical
+ * control type and the hint scale must change the deterministic PNG without a
+ * GPU. The phase trace mirrors the real backend: an optional "model load"
+ * when the resident tier/adapter/control state changes, one "image encode"
+ * stage per VAE encode (control image, inpaint source), then the DiT steps. */
+static qzi_status stub_generate_qwen21_control(
+                                    void *context,
+                                    const qzi_qwen21_control_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap)
+{
+    stub_state *s = (stub_state *)context;
+    qzi_status status;
+    uint8_t *rgb, *png;
+    size_t png_size = 0;
+    const qzi_qwen21_request *base = &request->base;
+    const char *tier = base->tier && *base->tier ? base->tier : "turbo";
+    const char *lora = base->lora ? base->lora : "";
+    int32_t steps = base->steps > 0 ? base->steps : 8;
+    int32_t encodes = (request->control_rgb ? 1 : 0) +
+                      (request->inpaint_rgb ? 1 : 0);
+    int switched;
+    double start = qzi_now_seconds();
+    uint64_t tag = 0x5132314354524CULL; /* "Q21CTRL" */
+
+    /* Validate BEFORE hashing caller-owned pixels. */
+    status = qzi_validate_qwen21_control(request, error, error_cap);
+    if (status != QZI_OK) return status;
+
+    switched = (s->resident != QZI_MODEL_QWEN21) ||
+               strcmp(s->tier, tier) != 0 ||
+               strcmp(s->lora, lora) != 0 ||
+               s->lora_scale != base->lora_scale ||
+               s->qwen21_control != 1;
+
+    tag ^= qzi_fnv1a(tier) ^ qzi_fnv1a(lora) ^
+           qzi_fnv1a(base->negative_prompt ? base->negative_prompt : "");
+    tag ^= (uint64_t)(uint32_t)steps * 0x9E3779B97F4A7C15ULL;
+    tag ^= float_bits(base->guidance) * 0xBF58476D1CE4E5B9ULL;
+    tag ^= float_bits(base->lora_scale) * 0x94D049BB133111EBULL;
+    tag ^= s->config_tag;
+    tag ^= qzi_fnv1a(request->control_type ? request->control_type : "auto") *
+           0x9E3779B97F4A7C15ULL;
+    tag ^= float_bits(request->control_scale) * 0xBF58476D1CE4E5B9ULL;
+    if (request->control_rgb) {
+        const size_t pixels = (size_t)request->control_width *
+                              (size_t)request->control_height;
+        tag ^= 0x4354524C494D4731ULL; /* "CTRLIMG1" */
+        tag ^= hash_bytes(request->control_rgb, 3u * pixels) *
+               0xD6E8FEB86659FD93ULL;
+        tag ^= (uint64_t)request->control_width << 32 ^
+               (uint64_t)request->control_height;
+    }
+    if (request->inpaint_rgb) {
+        const size_t pixels = (size_t)request->inpaint_width *
+                              (size_t)request->inpaint_height;
+        tag ^= 0x494E5041494D4731ULL; /* "INPAIMG1" */
+        tag ^= hash_bytes(request->inpaint_rgb, 3u * pixels) *
+               0x94D049BB133111EBULL;
+        tag ^= (uint64_t)request->inpaint_width << 32 ^
+               (uint64_t)request->inpaint_height;
+    }
+    if (request->mask) {
+        const size_t pixels = (size_t)request->mask_width *
+                              (size_t)request->mask_height;
+        tag ^= 0x4D41534B32315F31ULL; /* "MASK21_1" */
+        tag ^= hash_bytes(request->mask, pixels) * 0xBF58476D1CE4E5B9ULL;
+        tag ^= (uint64_t)request->mask_width << 32 ^
+               (uint64_t)request->mask_height;
+    }
+
+    if (!s->qwen21_dir) {
+        qzi_set_error(error, error_cap,
+                      "qwen21 model pack is not configured (qwen21_dir)");
+        return QZI_ERR_NOT_CONFIGURED;
+    }
+    status = run_phases(callbacks, start, QZI_MODEL_QWEN21, switched, steps,
+                        (int)encodes, s, error, error_cap);
+    if (status != QZI_OK) return status;
+
+    snprintf(s->tier, sizeof(s->tier), "%s", tier);
+    snprintf(s->lora, sizeof(s->lora), "%s", lora);
+    s->lora_scale = base->lora_scale;
+    s->qwen21_control = 1;
+
+    rgb = make_pixels(base->prompt, (uint32_t)base->width,
+                      (uint32_t)base->height, 3u, base->seed, tag,
+                      error, error_cap);
+    if (!rgb) return QZI_ERR_OUT_OF_MEMORY;
+    png = qzi_png_encode_rgb8(rgb, (uint32_t)base->width,
+                              (uint32_t)base->height, &png_size,
+                              error, error_cap);
+    free(rgb);
+    if (!png) return QZI_ERR_ENGINE;
+
+    memset(out_image, 0, sizeof(*out_image));
+    out_image->data = png;
+    out_image->size = png_size;
+    out_image->width = (uint32_t)base->width;
+    out_image->height = (uint32_t)base->height;
+    return QZI_OK;
+}
+
 /* Shared Z-Image implementation. `control` is NULL for plain text-to-image;
  * when present, the deterministic tag mixes in the control image pixels, the
  * canonical control type and the context scale, and the phase trace gains the
@@ -779,7 +889,8 @@ const qzi_backend qzi_reference_vtable = {
     stub_set_memory_profile,
     stub_generate_zimage_lora,
     stub_generate_zimage_control_lora,
-    stub_generate_zimage_inpaint_lora
+    stub_generate_zimage_inpaint_lora,
+    stub_generate_qwen21_control
 };
 
 /* The vtable's context pointer must be per-engine, not a global: qzi.c copies

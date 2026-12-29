@@ -122,7 +122,7 @@ public class ZImageInpaintTests
         Assert.True(NativeLibrary.TryGetExport(handle, "qzi_abi_features",
                                                out IntPtr features));
         uint bits = ((delegate* unmanaged<uint>)features)();
-        Assert.Equal(0u, bits & ~0xFFu); // no stray bits beyond the eight increments
+        Assert.Equal(0u, bits & ~0x1FFu); // no stray bits beyond the nine increments
 
         if (!client.SupportsInpaint)
         {
@@ -133,8 +133,8 @@ public class ZImageInpaintTests
             return;
         }
 
-        // Fresh library: all eight bits and a matching layout export.
-        Assert.Equal(0xFFu, bits);
+        // Fresh library: all nine bits and a matching layout export.
+        Assert.Equal(0x1FFu, bits);
         Assert.True(NativeLibrary.TryGetExport(handle, "qzi_zimage_inpaint_layout",
                                                out IntPtr layout));
         Assert.True(NativeLibrary.TryGetExport(handle, "qzi_generate_zimage_inpaint", out _));

@@ -58,6 +58,7 @@ public sealed class ModelCatalog
         Dictionary<string, ResolvedRoot> roots = new(StringComparer.Ordinal);
         roots["qwen21_dir"] = Resolve(config, options.Qwen21Directory, QziConfig.Qwen21DirectoryVariable);
         roots["qwen21_lora_dir"] = Resolve(config, options.Qwen21LoraDirectory, QziConfig.LoraDirectoryVariable);
+        roots["qwen21_control_dir"] = Resolve(config, options.Qwen21ControlDirectory, QziConfig.Qwen21ControlDirectoryVariable);
         roots["zimage_dir"] = Resolve(config, options.ZImageDirectory, QziConfig.ZImageDirectoryVariable);
         roots["zimage_nunchaku_dir"] = Resolve(config, options.ZImageNunchakuDirectory, QziConfig.NunchakuDirectoryVariable);
         roots["zimage_control_dir"] = Resolve(config, options.ZImageControlDirectory, QziConfig.ZImageControlDirectoryVariable);
@@ -379,8 +380,10 @@ public sealed class ModelCatalog
         [
             "# QwenZImage.NET — manual model download",
             "",
-            "All links below are the WanGP Hugging Face `resolve/main` URLs used by",
-            "`D:/AI/Wan2GP` (`defaults/*.json`, the model handlers and `preprocessing/*/assets.py`).",
+            "All links below are the upstream URLs from the static catalogue: WanGP Hugging Face",
+            "`resolve/main` URLs used by `D:/AI/Wan2GP` (`defaults/*.json`, the model handlers and",
+            "`preprocessing/*/assets.py`), plus the ModelScope-hosted Qwen-Image 2.1 ControlNet-Union",
+            "checkpoint (ModelScope URLs are never rewritten by the mirror).",
             "When `QZI_HF_MIRROR` is set, each entry lists **both** the canonical WanGP",
             "source URL and the effective mirror URL used by the copy/paste command.",
             "This project does **not** bundle or redistribute weights; check each upstream",
@@ -462,6 +465,9 @@ public sealed class ModelCatalog
             "- `zimage_control_dir` may name **one** `.safetensors` file or a directory;",
             "  when it is a directory the engine matches the",
             "  `Z-Image-Turbo-Fun-Controlnet-Union2.1_*.safetensors` prefix.",
+            "- `qwen21_control_dir` may name **one** `.safetensors` file or a directory;",
+            "  when it is a directory the engine matches the",
+            "  `Qwen-Image-2.1-Fun-Controlnet-Union*.safetensors` prefix.",
             "- `preprocess_dir` is WebUI-only: the native engine ignores it.",
             "- After editing the file, **restart the WebUI** — the native engine reads",
             "  its config once at `qzi_engine_create()`.",

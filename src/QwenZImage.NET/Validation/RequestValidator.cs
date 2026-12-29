@@ -43,6 +43,9 @@ public static class RequestValidator
             // Identity reference derives from the ordinary qwen21 options, so
             // it must be matched before the base record or its rules are skipped.
             case Qwen21IdentityRefOptions identity: Validate(identity); break;
+            // Qwen-Image 2.1 ControlNet also derives from the ordinary qwen21
+            // options, so it must be matched before the base record as well.
+            case Qwen21ControlOptions qwenControl: Validate(qwenControl); break;
             case QwenImageOptions qwen: Validate(qwen); break;
             // Inpaint derives from the ControlNet options, so it must be
             // matched first or its mask rules would be skipped.
@@ -382,6 +385,80 @@ public static class RequestValidator
             throw new ArgumentException(
                 $"Mask dimensions must be 1..{QziRasterImage.MaxSide} per side and " +
                 "at most 2048*2048 total pixels.", nameof(options));
+    }
+
+    /// <summary>
+    /// Validates a Qwen-Image 2.1 Fun ControlNet-Union request. Mirrors
+    /// <c>qzi_validate_qwen21_control()</c>: the ordinary qwen21 rules apply
+    /// to the embedded base request (including the LoRA fields), then the
+    /// optional control image, control type / scale, optional inpaint source,
+    /// mask and reserved flags are checked. At least one of
+    /// <see cref="Qwen21ControlOptions.ControlImage"/> /
+    /// <see cref="Qwen21ControlOptions.InpaintImage"/> is required, and a mask
+    /// requires an inpaint source.
+    /// </summary>
+    public static void Validate(Qwen21ControlOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        Validate((QwenImageOptions)options);
+
+        if (options.ControlImage is null && options.InpaintImage is null)
+            throw new ArgumentException(
+                "At least one of ControlImage / InpaintImage is required for " +
+                "Qwen-Image 2.1 ControlNet generation.", nameof(options));
+
+        if (options.ControlImage is { } control)
+            ValidateControlRaster(control, "ControlImage", nameof(options));
+        if (options.InpaintImage is { } inpaint)
+            ValidateControlRaster(inpaint, "InpaintImage", nameof(options));
+
+        if (options.Mask is { } mask)
+        {
+            if (mask.Channels != 1)
+                throw new ArgumentException(
+                    "Mask must be a single-channel 8-bit raster.", nameof(options));
+            ValidateControlDimensions(mask, "Mask", nameof(options));
+            if (options.InpaintImage is null)
+                throw new ArgumentException(
+                    "Mask requires InpaintImage (the source image to preserve).",
+                    nameof(options));
+        }
+
+        string? type = options.EffectiveControlType;
+        if (!Qwen21ControlOptions.IsValidControlType(type))
+            throw new ArgumentException(
+                "ControlType must be null/auto/pose/canny/depth/hed/lineart/mlsd/" +
+                "scribble/grayscale/raw (case-insensitive).", nameof(options));
+
+        float scale = options.ControlScale;
+        if (!float.IsFinite(scale) || (scale != 0.0f && (scale < 0.05f || scale > 2.0f)))
+            throw new ArgumentException(
+                "ControlScale must be 0 (engine default 1.0) or finite and in 0.05..2.0.",
+                nameof(options));
+
+        if (options.Flags != 0)
+            throw new ArgumentException("Flags is reserved and must be 0.", nameof(options));
+    }
+
+    private static void ValidateControlRaster(QziRasterImage image, string label,
+                                              string paramName)
+    {
+        if (image.Channels != 3)
+            throw new ArgumentException(
+                $"{label} must be a 3-channel planar RGB image.", paramName);
+        ValidateControlDimensions(image, label, paramName);
+    }
+
+    private static void ValidateControlDimensions(QziRasterImage image, string label,
+                                                  string paramName)
+    {
+        if (image.Width <= 0 || image.Height <= 0 ||
+            image.Width > QziRasterImage.MaxSide ||
+            image.Height > QziRasterImage.MaxSide ||
+            (long)image.Width * image.Height > QziRasterImage.MaxPixels)
+            throw new ArgumentException(
+                $"{label} dimensions must be 1..{QziRasterImage.MaxSide} per side and " +
+                "at most 2048*2048 total pixels.", paramName);
     }
 
     private static void ValidatePrompt(string? prompt)

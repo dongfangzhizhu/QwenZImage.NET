@@ -213,7 +213,17 @@ const I18N = {
   "Manual download — exact addresses, resumable commands &amp; config changes": "手动下载 —— 精确地址、可续传命令与配置修改",
   "bare file name · turbo &amp; base": "纯文件名 · turbo 与 base",
   "canny edges (WanGP &quot;EV&quot;)": "canny 边缘（WanGP \"EV\"）",
-  "gray (WanGP &quot;C&quot;)": "灰度（WanGP \"C\"）"
+  "gray (WanGP &quot;C&quot;)": "灰度（WanGP \"C\"）",
+  "Qwen-Image 2.1 · ControlNet Union": "Qwen-Image 2.1 · ControlNet Union",
+  "Optional inpaint · brush mask": "可选局部重绘 · 笔刷蒙版",
+  "hed": "hed",
+  "lineart": "lineart",
+  "mlsd": "mlsd",
+  "grayscale": "grayscale",
+  "0 (engine default 1.0)": "0（引擎默认 1.0）",
+  "Unavailable: the loaded native library has no qwen21 control export": "不可用：当前加载的原生库没有 Qwen-Image 2.1 ControlNet 导出",
+  "Qwen-Image 2.1 Fun ControlNet-Union: control image + optional inpaint mask": "Qwen-Image 2.1 Fun ControlNet-Union：控制图 + 可选局部重绘蒙版",
+  "Upload a control image before queueing a Qwen-Image 2.1 ControlNet job.": "提交 Qwen-Image 2.1 ControlNet 任务前请上传控制图。"
 }
 };
 const TRANSLATIONS = Object.entries(I18N.zh).sort((a, b) => b[0].length - a[0].length);
@@ -334,6 +344,11 @@ const state = {
   // the control image above plus the shared brush mask canvas (white =
   // repaint, black = keep); no second image component is introduced.
   inpaintAvailable: true,
+  // Ninth additive ABI v1 increment: Qwen-Image 2.1 Fun ControlNet-Union.
+  // Reuses the control upload / type / scale fields above and, optionally,
+  // the shared brush mask canvas; health gates the model option.
+  qwen21ControlAvailable: true,
+  controlScaleFamily: null,
   drawing: false,
   lastPoint: null,
   // Model weight downloads: /api/models is a snapshot polled while transfers
@@ -355,6 +370,10 @@ const isEditMode = () => $("model").value === "qwen21-edit";
 const isIdentityMode = () => $("model").value === "qwen21-identity";
 const isControlMode = () => $("model").value === "zimage-control";
 const isInpaintMode = () => $("model").value === "zimage-inpaint";
+// Ninth additive increment: Qwen-Image 2.1 Fun ControlNet-Union. It is a
+// qwen21-family mode (32-px steps, tier / LoRA / negative prompt apply) that
+// reuses the shared control upload fields.
+const isQwenControlMode = () => $("model").value === "qwen21-control";
 // Inpaint is a strict superset of ControlNet: it always carries a control
 // image, so the control upload / type / scale fields are shared by both.
 const isControlLike = () => isControlMode() || isInpaintMode();

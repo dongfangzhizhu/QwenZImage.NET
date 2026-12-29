@@ -19,6 +19,14 @@ public static class RequestMapper
         "auto", "pose", "canny", "depth", "scribble", "raw"
     };
 
+    // Mirrors Qwen21ControlOptions' canonical control types (the Qwen-Image
+    // 2.1 Fun ControlNet-Union vocabulary, a superset of the Z-Image one).
+    private static readonly HashSet<string> CanonicalQwenControlTypes = new(StringComparer.Ordinal)
+    {
+        "auto", "pose", "canny", "depth", "hed", "lineart", "mlsd", "scribble",
+        "grayscale", "raw"
+    };
+
     public static GenerationOptions ToOptions(GenerateRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -43,6 +51,13 @@ public static class RequestMapper
         bool hasIdentityRefs = request.IdentityRefs is { Count: > 0 };
         bool wantsIdentity = identityAlias || hasIdentityRefs;
 
+        // The ninth additive ABI v1 increment: Qwen-Image 2.1 Fun ControlNet-
+        // Union. Selected by an explicit "qwen21-control" model alias, or by a
+        // plain qwen21 request that carries a control_image.
+        bool qwenControlAlias = model is "qwen21-control" or "qwen21_control" or
+            "qwen-image-control" or "qwen21-controlnet" or "qwen-image-controlnet";
+        if (qwenControlAlias) model = "qwen21";
+
         // Z-Image Turbo Fun ControlNet Union is the Z-Image counterpart of the
         // edit mode: an explicit "zimage-control" model, or a plain zimage
         // request that simply carries a control_image. Z-Image Union 2.x inpaint
@@ -52,18 +67,32 @@ public static class RequestMapper
         bool inpaintAlias = model is "zimage-inpaint" or "zimage_inpaint" or "z-image-inpaint";
         if (controlAlias || inpaintAlias) model = "zimage";
 
+        bool isQwenModel = model is "qwen21" or "qwen" or "qwen-image";
+        bool isZImageModel = model is "zimage" or "z-image" or "z_image";
+
         bool hasControlImage = !string.IsNullOrWhiteSpace(request.ControlImage);
         bool hasMaskImage = !string.IsNullOrWhiteSpace(request.MaskImage);
-        bool wantsControl = controlAlias || hasControlImage;
-        // control_image + mask_image together upgrade a ControlNet job to inpaint.
-        bool wantsInpaint = inpaintAlias || (wantsControl && hasMaskImage);
+        bool hasInpaintImage = !string.IsNullOrWhiteSpace(request.InpaintImage);
+        // Z-Image ControlNet flags only apply to the Z-Image model; a qwen21
+        // request with a control_image is Qwen-Image 2.1 ControlNet instead.
+        bool wantsControl = isZImageModel && (controlAlias || hasControlImage);
+        // control_image + mask_image together upgrade a Z-Image ControlNet job
+        // to inpaint.
+        bool wantsInpaint = isZImageModel && (inpaintAlias || (wantsControl && hasMaskImage));
         // Inpaint always carries a control image, so keep the ControlNet model /
         // edit-exclusion / capability gates applying to inpaint jobs as well.
         if (wantsInpaint) wantsControl = true;
+        bool wantsQwenControl = qwenControlAlias || (isQwenModel && hasControlImage);
+        if (!wantsQwenControl && hasInpaintImage)
+            throw new ArgumentException(
+                "inpaint_image requires control_image or model 'qwen21-control'.");
 
         if (wantsEdit && (wantsControl || wantsInpaint))
             throw new ArgumentException(
                 "Image editing and Z-Image ControlNet are mutually exclusive features.");
+        if (wantsEdit && wantsQwenControl)
+            throw new ArgumentException(
+                "Image editing and Qwen-Image 2.1 ControlNet are mutually exclusive features.");
         if (wantsIdentity && wantsEdit)
             throw new ArgumentException(
                 "identity_refs and reference_image are mutually exclusive: identity_refs " +
@@ -73,7 +102,11 @@ public static class RequestMapper
             throw new ArgumentException(
                 "Identity references and Z-Image ControlNet / inpaint are mutually " +
                 "exclusive features.");
-        if (wantsIdentity && model is not ("qwen21" or "qwen" or "qwen-image"))
+        if (wantsIdentity && wantsQwenControl)
+            throw new ArgumentException(
+                "Identity references and Qwen-Image 2.1 ControlNet are mutually " +
+                "exclusive features.");
+        if (wantsIdentity && !isQwenModel)
             throw new ArgumentException(
                 "Identity references are a Qwen-Image 2.1 feature; use model " +
                 "'qwen21-identity'.");
@@ -84,17 +117,17 @@ public static class RequestMapper
                                request.ReferenceEncodeMaxSide is not null))
             throw new ArgumentException(
                 "identity_ref_weight / reference_encode_max_side require identity_refs.");
-        if (wantsEdit && model is not ("qwen21" or "qwen" or "qwen-image"))
+        if (wantsEdit && !isQwenModel)
             throw new ArgumentException(
                 "Image editing is a Qwen-Image 2.1 feature; use model 'qwen21-edit'.");
-        if (wantsControl && model is not ("zimage" or "z-image" or "z_image"))
+        if (wantsControl && !isZImageModel)
             throw new ArgumentException(
                 "Z-Image ControlNet is a Z-Image feature; use model 'zimage-control'.");
-        if (!wantsEdit && HasEditParameters(request, wantsControl))
+        if (!wantsEdit && HasEditParameters(request, wantsControl || wantsQwenControl))
             throw new ArgumentException(
                 "mask_image / strength / masking_strength and the advanced edit fields " +
                 "(margin_*, model_mode, rgba) require reference_image.");
-        if (!wantsControl && HasControlParameters(request))
+        if (!wantsControl && !wantsQwenControl && HasControlParameters(request))
             throw new ArgumentException(
                 "control_type / control_scale require control_image.");
 
@@ -102,14 +135,16 @@ public static class RequestMapper
         {
             "qwen21" or "qwen" or "qwen-image" =>
                 wantsIdentity ? MapQwen21IdentityRef(request)
-                : wantsEdit ? MapQwen21Edit(request) : MapQwen21(request),
+                : wantsEdit ? MapQwen21Edit(request)
+                : wantsQwenControl ? MapQwen21Control(request)
+                : MapQwen21(request),
             "zimage" or "z-image" or "z_image" =>
                 wantsInpaint ? MapZImageInpaint(request)
                 : wantsControl ? MapZImageControl(request)
                 : MapZImage(request),
             _ => throw new ArgumentException(
                 $"Unknown model '{request.Model}'. Use 'qwen21', 'qwen21-edit', " +
-                "'zimage' or 'zimage-control'.")
+                "'qwen21-control', 'zimage' or 'zimage-control'.")
         };
 
         RequestValidator.Validate(options);
@@ -214,6 +249,60 @@ public static class RequestMapper
                 $"{AllowLocalPathsVariable}=1 for trusted local-only scripted callers.");
         }
         return QziRasterImage.FromPngBase64(source);
+    }
+
+    /// <summary>
+    /// Qwen-Image 2.1 Fun ControlNet-Union: copies the common t2i fields from
+    /// <see cref="MapQwen21"/> (including LoRA, which composes with ControlNet
+    /// through the embedded base request) and decodes the optional control
+    /// guide, inpaint source and mask. At least one of control_image /
+    /// inpaint_image is required; the library validator enforces that plus the
+    /// mask -> inpaint_image dependency and the control type / scale bounds.
+    /// </summary>
+    private static Qwen21ControlOptions MapQwen21Control(GenerateRequest request)
+    {
+        string? controlData = NullIfBlank(request.ControlImage);
+        string? inpaintData = NullIfBlank(request.InpaintImage);
+        if (controlData is null && inpaintData is null)
+            throw new ArgumentException(
+                "control_image and/or inpaint_image (a base64 PNG) is required for " +
+                "Qwen-Image 2.1 ControlNet.");
+
+        string? type = NormalizeControlType(request.ControlType);
+        if (type is not null && !CanonicalQwenControlTypes.Contains(type))
+            throw new ArgumentException(
+                $"Unknown control_type '{request.ControlType}'. Use auto, pose, " +
+                "canny, depth, hed, lineart, mlsd, scribble, grayscale or raw.");
+
+        string? maskData = NullIfBlank(request.MaskImage);
+        QwenImageOptions common = MapQwen21(request);
+        return new Qwen21ControlOptions
+        {
+            Prompt = common.Prompt,
+            Width = common.Width,
+            Height = common.Height,
+            Seed = common.Seed,
+            Tier = common.Tier,
+            Steps = common.Steps,
+            Guidance = common.Guidance,
+            NegativePrompt = common.NegativePrompt,
+            Lora = common.Lora,
+            LoraScale = common.LoraScale,
+            ControlImage = controlData is null
+                ? null
+                : QziRasterImage.FromPngBase64(controlData),
+            ControlType = type,
+            // null (or an explicit 0) is the ABI sentinel for the engine
+            // default 1.0; other values are validated in 0.05..2.0.
+            ControlScale = request.ControlScale ?? 0.0f,
+            InpaintImage = inpaintData is null
+                ? null
+                : QziRasterImage.FromPngBase64(inpaintData),
+            Mask = maskData is null
+                ? null
+                : QziRasterImage.FromPngBase64(maskData, mask: true),
+            Flags = 0
+        };
     }
 
     /// <summary>

@@ -37,6 +37,15 @@ typedef struct qzen_qwen21_request {
      * <|image_pad|> whose four VAE latent tokens replace that single text row.
      * NULL keeps the legacy [text ; refs ; target] layout. */
     const uint8_t *image_pad_mask;
+    /* Optional Qwen-Image 2.1 Fun ControlNet-Union condition: F32
+     * [height*width][129] row-major = 64 control latent + 1 keep mask
+     * (1 = keep, 0 = regenerate) + 64 inpaint latent, one row per target
+     * token in raster order. NULL keeps the base forward byte-for-byte.
+     * Device path only (QWEN21_GPU=1), control weights attached through
+     * qzen_qwen21_control_attach(), and mutually exclusive with image_refs /
+     * image_pad_mask. */
+    const float *control_context;
+    float control_scale; /* hint weight, 1.0 = as published; 0 = off */
 } qzen_qwen21_request;
 
 /* Open a single-file checkpoint and read the resident (non-block) weights.
@@ -105,6 +114,21 @@ int qzen_qwen21_block_forward_device(qzen_qwen21_model *model, int layer,
                                    const float *hidden, int text_tokens,
                                    int height, int width, float sigma, float *out,
                                    char *error, size_t error_size);
+
+/* --- Qwen-Image 2.1 Fun ControlNet-Union (VACE-style) --------------------
+ * A parallel chain of 16 BF16 control blocks (layers 0,2,...,30 of the base
+ * DiT) plus control_img_in (129 -> 4096) produces one per-layer skip hint
+ * that the base forward adds to the joint hidden state:
+ *     hidden = hidden + hints[k] * control_scale.
+ * The ~7.0 GiB checkpoint is uploaded lazily into the DiT's resident GPU
+ * context (device path only, resident blocks only). Attaching twice replaces
+ * the previous weights. Returns 1 on success. */
+int qzen_qwen21_control_attach(qzen_qwen21_model *model, const char *checkpoint,
+                               char *error, size_t error_size);
+/* Release the resident control blocks. The DiT itself stays loaded. */
+void qzen_qwen21_control_detach(qzen_qwen21_model *model);
+/* 1 when the control blocks are resident on this model's device context. */
+int qzen_qwen21_control_ready(const qzen_qwen21_model *model);
 
 
 #endif

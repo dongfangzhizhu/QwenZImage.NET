@@ -78,6 +78,7 @@ static int q21_velocity_refs(qzen_qwen21_model *dit, const float *text,
                              const float *const *image_refs,
                              const int *ref_heights, const int *ref_widths,
                              int ref_count, const uint8_t *image_pad_mask,
+                             const float *control_context, float control_scale,
                              float *velocity, char *error, size_t error_size) {
     qzen_qwen21_request request;
     memset(&request, 0, sizeof(request));
@@ -93,6 +94,8 @@ static int q21_velocity_refs(qzen_qwen21_model *dit, const float *text,
     request.ref_widths = ref_widths;
     request.ref_count = ref_count;
     request.image_pad_mask = image_pad_mask;
+    request.control_context = control_context;
+    request.control_scale = control_scale;
     return qzen_qwen21_forward(dit, &request, velocity, NULL, error, error_size);
 }
 
@@ -100,8 +103,8 @@ static int q21_velocity(qzen_qwen21_model *dit, const float *text, int text_toke
                         const float *latent_grid, int height, int width, float sigma,
                         float *velocity, char *error, size_t error_size) {
     return q21_velocity_refs(dit, text, text_tokens, latent_grid, height, width,
-                             sigma, NULL, NULL, NULL, 0, NULL, velocity, error,
-                             error_size);
+                             sigma, NULL, NULL, NULL, 0, NULL, NULL, 0.0f,
+                             velocity, error, error_size);
 }
 
 /* ---------------------------------------------------------------- LanPaint */
@@ -191,15 +194,27 @@ static int q21_lp_target(qzen_qwen21_model *dit, const qzen_qwen21_sample *sampl
                          const float *r, float sigma, int tokens,
                          float *positive, float *negative, float *m,
                          char *error, size_t error_size) {
-    if (!q21_velocity(dit, sample->text, sample->text_tokens, r, sample->height,
-                      sample->width, sigma, positive, error, error_size))
+    if (!q21_velocity_refs(dit, sample->text, sample->text_tokens, r,
+                           sample->height, sample->width, sigma,
+                           sample->image_refs, sample->ref_heights,
+                           sample->ref_widths, sample->ref_count,
+                           sample->image_pad_mask,
+                           sample->control_context, sample->control_scale,
+                           positive, error, error_size))
         return 0;
     const int has_neg = negative != NULL;
-    if (has_neg &&
-        !q21_velocity(dit, sample->negative, sample->negative_tokens, r,
-                      sample->height, sample->width, sigma, negative, error,
-                      error_size))
-        return 0;
+    if (has_neg) {
+        const int neg_refs = sample->neg_image_pad_mask ? sample->ref_count : 0;
+        if (!q21_velocity_refs(dit, sample->negative, sample->negative_tokens, r,
+                               sample->height, sample->width, sigma,
+                               neg_refs ? sample->image_refs : NULL,
+                               neg_refs ? sample->ref_heights : NULL,
+                               neg_refs ? sample->ref_widths : NULL,
+                               neg_refs, sample->neg_image_pad_mask,
+                               sample->control_context, sample->control_scale,
+                               negative, error, error_size))
+            return 0;
+    }
     const double s = (double)sigma;
     const double signal = 1.0 - s;
     const double lam = 8.0;
@@ -369,6 +384,18 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
                  "LanPaint requires both an edit mask and an encoded reference");
         return 0;
     }
+    if (sample->control_context &&
+        (sample->ref_count > 0 || sample->image_pad_mask)) {
+        snprintf(error, error_size,
+                 "Qwen-Image 2.1 ControlNet cannot be combined with identity "
+                 "references");
+        return 0;
+    }
+    if (sample->control_context && !(sample->control_scale > 0.0f)) {
+        snprintf(error, error_size,
+                 "Qwen-Image 2.1 ControlNet requires a positive control_scale");
+        return 0;
+    }
     const int tokens = sample->height * sample->width;
     const float *mean = qzen_qwen21_vae_latent_mean(vae);
     const float *std = qzen_qwen21_vae_latent_std(vae);
@@ -480,8 +507,9 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
                                sample->height, sample->width, sigma,
                                sample->image_refs, sample->ref_heights,
                                sample->ref_widths, sample->ref_count,
-                               sample->image_pad_mask, positive, error,
-                               error_size)) {
+                               sample->image_pad_mask,
+                               sample->control_context, sample->control_scale,
+                               positive, error, error_size)) {
             goto done;
         }
         if (negative && sample->guidance != 1.0f) {
@@ -489,13 +517,20 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
                 snprintf(error, error_size, "cancelled");
                 goto done;
             }
-            /* Unconditional pass uses plain text without image_pad_mask, so pass
-             * ref_count = 0 to avoid mismatched joint-layout bookkeeping. */
+            /* Wan2GP: when multimodal image references are present on the
+             * negative prompt, pass the same image_refs and neg_image_pad_mask
+             * so CFG guides the text without over-amplifying the reference
+             * image. ControlNet conditioning is also shared by both passes. */
+            const int neg_refs = sample->neg_image_pad_mask ? sample->ref_count : 0;
             if (!q21_velocity_refs(dit, sample->negative,
                                    sample->negative_tokens, grid,
                                    sample->height, sample->width, sigma,
-                                   NULL, NULL, NULL, 0,
-                                   NULL, negative, error, error_size)) {
+                                   neg_refs ? sample->image_refs : NULL,
+                                   neg_refs ? sample->ref_heights : NULL,
+                                   neg_refs ? sample->ref_widths : NULL,
+                                   neg_refs, sample->neg_image_pad_mask,
+                                   sample->control_context, sample->control_scale,
+                                   negative, error, error_size)) {
                 goto done;
             }
             const size_t total_elems = (size_t)tokens * Q21_LATENT_CHANNELS;
@@ -521,15 +556,33 @@ int qzen_qwen21_pipeline_run_ex(qzen_qwen21_model *dit, qzen_qwen21_vae *vae,
             }
         }
         /* WanGP: known = original * (1 - sigma_next) + noise * sigma_next;
-         * latents = known * (1 - mask) + latents * mask. */
-        if (sample->latent_mask && step < step_offset + masked_steps) {
-            const float keep = 1.0f - next;
-            for (int token = 0; token < tokens; token++) {
-                if (sample->latent_mask[token]) continue;
-                for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {
-                    const size_t index = (size_t)channel * tokens + token;
-                    grid[index] = keep * sample->init_latent[index] +
-                                  next * sample->latent[index];
+         * latents = known * (1 - mask) + latents * mask.
+         * For Red Canvas outpainting with an interior mask, WanGP uses
+         * step_mask = (1 - user_mask) while step < first_step, delaying only
+         * the painted interior strokes while red margins always run the full
+         * schedule. */
+        if (sample->latent_mask) {
+            if (outpainting) {
+                if (step < first_step) {
+                    const float keep = 1.0f - next;
+                    for (int token = 0; token < tokens; token++) {
+                        if (!sample->latent_mask[token]) continue;
+                        for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {
+                            const size_t index = (size_t)channel * tokens + token;
+                            grid[index] = keep * sample->init_latent[index] +
+                                          next * sample->latent[index];
+                        }
+                    }
+                }
+            } else if (step < step_offset + masked_steps) {
+                const float keep = 1.0f - next;
+                for (int token = 0; token < tokens; token++) {
+                    if (sample->latent_mask[token]) continue;
+                    for (int channel = 0; channel < Q21_LATENT_CHANNELS; channel++) {
+                        const size_t index = (size_t)channel * tokens + token;
+                        grid[index] = keep * sample->init_latent[index] +
+                                      next * sample->latent[index];
+                    }
                 }
             }
         }

@@ -9,6 +9,7 @@
   "windows": {
     "qwen21_dir": "D:/AI/convert/minimax/h3-models/qwen21",
     "qwen21_lora_dir": "D:/AI/convert/minimax/h3-models/qwen21/loras",
+    "qwen21_control_dir": "D:/AI/convert/minimax/h3-models/qwen21_control",
     "zimage_dir": "D:/AI/convert/minimax/h3-models/zimage",
     "zimage_lora_dir": "D:/AI/convert/minimax/h3-models/zimage/loras",
     "zimage_nunchaku_dir": "D:/AI/convert/minimax/h3-models/zimage_nunchaku",
@@ -19,6 +20,7 @@
   "linux": {
     "qwen21_dir": "~/h3-models/qwen21",
     "qwen21_lora_dir": "~/h3-models/qwen21/loras",
+    "qwen21_control_dir": "~/h3-models/qwen21_control",
     "zimage_dir": "~/h3-models/zimage",
     "zimage_lora_dir": "~/h3-models/zimage/loras",
     "zimage_nunchaku_dir": "~/h3-models/zimage_nunchaku",

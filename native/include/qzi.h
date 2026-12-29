@@ -85,6 +85,12 @@ extern "C" {
  * (qzi_generate_zimage_control_lora / qzi_generate_zimage_inpaint_lora) are
  * covered by this single bit. */
 #define QZI_FEATURE_ZIMAGE_LORA_CONTROL 0x80u
+/* Qwen-Image 2.1 Fun ControlNet-Union (ninth additive increment). A parallel
+ * chain of 16 BF16 control blocks emits per-layer skip hints that are added to
+ * the base DiT hidden state; the 129-channel control context is built from a
+ * control image (64), a keep mask (1) and an inpaint source (64). Works on
+ * both tiers and combines with the base.lora adapter fields. */
+#define QZI_FEATURE_QWEN21_CONTROL 0x100u
 
 /* WanGP accepts at most 10 ordered reference images. */
 #define QZI_MAX_IDENTITY_REFS 10u
@@ -434,6 +440,50 @@ typedef struct qzi_qwen21_identity_ref_request {
     uint32_t              flags;                  /* reserved, must be 0 */
 } qzi_qwen21_identity_ref_request;
 
+/* Qwen-Image 2.1 Fun ControlNet-Union (VACE-style), the NINTH additive ABI v1
+ * increment: qzi_qwen21_request and every existing export keep their exact
+ * layout, and the ordinary t2i request is embedded as the first member (so
+ * the existing lora / lora_scale fields apply unchanged: ControlNet + LoRA
+ * needs no separate entry point). Probe QZI_FEATURE_QWEN21_CONTROL,
+ * qzi_qwen21_control_layout() and qzi_generate_qwen21_control() before calling.
+ *
+ * The checkpoint is PAI/Qwen-Image-2.1-Fun-Controlnet-Union (7.03 GiB BF16,
+ * 16 control blocks on base layers 0,2,...,30, control_in_dim 129). All three
+ * image inputs are planar RGB8 (channel 0 occupies w*h bytes, then 1 and 2),
+ * cover-fitted to the output canvas independently, and folded into one
+ * 129-channel control context per target token:
+ *   control_latents (64)  = VAE encode of control_rgb, normalised (or zeros)
+ *   mask_latent    (1)    = 1 - mask, contracted to the 1/16 latent grid
+ *                           (1 = keep the source, 0 = regenerate; zeros when
+ *                           no mask is given)
+ *   inpaint_latent (64)   = VAE encode of inpaint_rgb * (mask < 0.5), i.e. the
+ *                           region to regenerate is zeroed (or zeros when no
+ *                           inpaint_rgb is given)
+ * control_rgb carries the structure condition (Canny / Depth / HED / Lineart /
+ * MLSD / Pose / Scribble / Grayscale, or any RGB guide); inpaint_rgb + mask
+ * carry the inpaint source. At least one of control_rgb / inpaint_rgb is
+ * required; mask requires inpaint_rgb. control_type is descriptive metadata
+ * only (this library runs NO edge / pose / depth estimator).
+ *
+ * control_scale is the hint weight: 1.0 is the published full strength, 0.0f
+ * is the "engine default" sentinel (1.0); any other value must be finite and
+ * lie in [0.05, 2.0]. The same conditioning is fed to both CFG passes. */
+typedef struct qzi_qwen21_control_request {
+    qzi_qwen21_request base;            /* the ordinary t2i request (incl. lora) */
+    const uint8_t     *control_rgb;     /* NULL or [3][cw*ch] planar RGB8 */
+    uint32_t           control_width;   /* 0 iff control_rgb is NULL */
+    uint32_t           control_height;  /* 0 iff control_rgb is NULL */
+    const char        *control_type;    /* NULL/"auto"/"pose"/"canny"/"depth"/"hed"/"lineart"/"mlsd"/"scribble"/"grayscale"/"raw" */
+    float              control_scale;   /* 0 sentinel (= 1.0), else 0.05..2.0 */
+    const uint8_t     *inpaint_rgb;     /* NULL or [3][iw*ih] planar RGB8 */
+    uint32_t           inpaint_width;   /* 0 iff inpaint_rgb is NULL */
+    uint32_t           inpaint_height;  /* 0 iff inpaint_rgb is NULL */
+    const uint8_t     *mask;            /* NULL or [mw*mh] 8-bit, white = repaint */
+    uint32_t           mask_width;      /* 0 iff mask is NULL */
+    uint32_t           mask_height;     /* 0 iff mask is NULL */
+    uint32_t           flags;           /* reserved, must be 0 */
+} qzi_qwen21_control_request;
+
 /* LOW-VRAM / MEMORY PROFILE, the SIXTH additive ABI v1 increment. Just like the
  * five before it, this is probed through qzi_abi_features() + export discovery;
  * no pre-existing struct, export or vtable slot changes size or position.
@@ -561,6 +611,9 @@ QZI_API size_t      qzi_zimage_lora_layout(void);
  * eighth additive increment (Z-Image ControlNet / inpaint + LoRA). */
 QZI_API size_t      qzi_zimage_control_lora_layout(void);
 QZI_API size_t      qzi_zimage_inpaint_lora_layout(void);
+/* sizeof(qzi_qwen21_control_request); ninth additive increment (Qwen-Image 2.1
+ * Fun ControlNet-Union). */
+QZI_API size_t      qzi_qwen21_control_layout(void);
 
 /* Reports sizeof() for the six POD structs above. Used by the managed wrapper
  * to fail fast on a struct-packing mismatch instead of corrupting memory. */
@@ -679,6 +732,20 @@ QZI_API qzi_status  qzi_generate_zimage_inpaint_lora(
 QZI_API qzi_status  qzi_generate_qwen21_identity_ref(
                                     qzi_engine *engine,
                                     const qzi_qwen21_identity_ref_request *request,
+                                    const qzi_callbacks *callbacks,
+                                    qzi_image *out_image,
+                                    char *error, size_t error_cap);
+
+/* Qwen-Image 2.1 Fun ControlNet-Union generation (ninth additive ABI v1
+ * increment). Same single-flight, progress, cancellation and buffer-ownership
+ * rules as qzi_generate_qwen21(). Returns QZI_ERR_UNSUPPORTED when the
+ * registered backend has no control slot, and QZI_ERR_NOT_CONFIGURED when the
+ * real backend has no qwen21_control_dir configured. The control_rgb /
+ * inpaint_rgb / mask buffers are only read during the call and remain owned
+ * by the caller. */
+QZI_API qzi_status  qzi_generate_qwen21_control(
+                                    qzi_engine *engine,
+                                    const qzi_qwen21_control_request *request,
                                     const qzi_callbacks *callbacks,
                                     qzi_image *out_image,
                                     char *error, size_t error_cap);
